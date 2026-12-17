@@ -25,8 +25,9 @@ mid-job. Tools: `ask_user`, `send_message`, `send_file`, `check_inbox`
   (gitignored, next to `server.py`) or real environment variables. If output
   ever contains a token, stop, do not repeat it, and tell the user to rotate
   it via BotFather. Verify with `python3 server.py --check` (prints no token).
-- **One user:** only `TELEGRAM_ALLOWED_USER_ID` may answer/ping. Everyone else
-  is silently ignored.
+- **One user (+ group extras):** only `TELEGRAM_ALLOWED_USER_ID` may answer/
+  ping in DM. Optional `TELEGRAM_GROUP_ALLOWED_USER_IDS` may answer/ping
+  **only in the configured group**, never in DM. Everyone else is ignored.
 - **Chats:** DM chat (`TELEGRAM_DM_CHAT_ID`, default = allowed user id) plus
   at most **one** group (`TELEGRAM_ALLOWED_CHAT_ID`). In the group the bot
   only reacts to pings: @mention, reply-to-bot, or `/command`.

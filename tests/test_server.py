@@ -149,6 +149,27 @@ class TestFilter(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual(m.text, "what is the status?")
 
+    def test_group_ping_keeps_other_user_mentions(self):
+        # Bug: _strip_mention removed every leading @mention, not just bot's.
+        # Preserve @MartaLight so the agent can see whom the user pinged.
+        m = srv.update_to_inbound(
+            make_update(f"@{BOT_NAME} @MartaLight check this", chat_id=GROUP,
+                        chat_type="supergroup"),
+            self.cfg, BOT_ID, BOT_NAME)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.text, "@MartaLight check this")
+        # reply-to-bot ping with a leading @mention of another user
+        upd = make_update("@MartaLight check this", chat_id=GROUP,
+                          chat_type="supergroup", reply_bot=True)
+        m2 = srv.update_to_inbound(upd, self.cfg, BOT_ID, BOT_NAME)
+        self.assertIsNotNone(m2)
+        self.assertEqual(m2.text, "@MartaLight check this")
+        # a mention entity with different capitalisation still pings the bot
+        upd3 = make_update("@TestBot hi", chat_id=GROUP, chat_type="supergroup")
+        upd3["message"]["entities"] = [{"type": "mention", "offset": 0, "length": 8}]
+        m3 = srv.update_to_inbound(upd3, self.cfg, BOT_ID, BOT_NAME)
+        self.assertIsNotNone(m3)
+
     def test_group_reply_to_bot_ping_accepted(self):
         m = srv.update_to_inbound(
             make_update("and then?", chat_id=GROUP, chat_type="group", reply_bot=True),
@@ -194,6 +215,33 @@ class TestFilter(unittest.TestCase):
         self.assertEqual(m.reply_text, "the original question")
         self.assertEqual(m.reply_from, "@alice")
         self.assertEqual(m.reply_media.kind, "photo")
+
+    def test_group_extra_user_allowed_in_group_only(self):
+        cfg = make_cfg(group_allowed_user_ids=(829192684, 171243365))
+        # Oscar (group extra) pinging in the configured group: accepted
+        m = srv.update_to_inbound(
+            make_update(f"@{BOT_NAME} hi group", user_id=829192684,
+                        chat_id=GROUP, chat_type="supergroup", uid=21),
+            cfg, BOT_ID, BOT_NAME)
+        self.assertIsNotNone(m)
+        # same extra user in DM: rejected (group-only, never pp/DM)
+        dm = srv.update_to_inbound(
+            make_update("hi dm", user_id=829192684, chat_id=829192684,
+                        chat_type="private", uid=22),
+            cfg, BOT_ID, BOT_NAME)
+        self.assertIsNone(dm)
+        # non-ping from extra user in group: still requires a ping
+        quiet = srv.update_to_inbound(
+            make_update("just chatting", user_id=171243365,
+                        chat_id=GROUP, chat_type="supergroup", uid=23),
+            cfg, BOT_ID, BOT_NAME)
+        self.assertIsNone(quiet)
+        # stranger pinging in group: still rejected
+        stranger = srv.update_to_inbound(
+            make_update(f"@{BOT_NAME} hi", user_id=999999,
+                        chat_id=GROUP, chat_type="supergroup", uid=24),
+            cfg, BOT_ID, BOT_NAME)
+        self.assertIsNone(stranger)
 
     def test_wrong_group_ignored(self):
         m = srv.update_to_inbound(
@@ -284,6 +332,32 @@ class TestBrokerAsync(unittest.IsolatedAsyncioTestCase):
         tag = await b.handle_inbound(inbound("fake", user_id=222))
         self.assertEqual(tag, "ignored-wrong-user")
         self.assertEqual(b.drain_inbox(), [])
+
+    async def test_group_extra_broker_and_status_redaction(self):
+        cfg = make_cfg(group_allowed_user_ids=(829192684,))
+        fake = FakeDeliverer(ok=True)
+        rec = Recorder()
+        b = srv.Broker(cfg, rec, fake)
+        b.attach_session("ses_aaaaaaaaaaaa1")
+        # group extra's ping is delivered to the session in the group
+        tag = await b.handle_inbound(inbound(
+            "group hello", user_id=829192684, chat_id=GROUP, chat_type="supergroup"))
+        self.assertEqual(tag, "delivered-to-session")
+        # same user in DM is ignored at broker level too
+        tag = await b.handle_inbound(inbound("dm hello", user_id=829192684))
+        self.assertEqual(tag, "ignored-wrong-user")
+        # /status from group must not leak a pending DM question's text
+        task = asyncio.create_task(b.ask_user("secret dm question", target="dm",
+                                              from_session="ses_aaaaaaaaaaaa1"))
+        await asyncio.sleep(0.05)
+        rec.sent.clear()
+        await b.handle_inbound(inbound(
+            "/status", user_id=829192684, chat_id=GROUP, chat_type="supergroup"))
+        status_reply = rec.sent[-1][1]
+        self.assertIn("pending question", status_reply)
+        self.assertNotIn("secret dm question", status_reply)
+        await b.handle_inbound(inbound("the answer"))
+        await asyncio.wait_for(task, 2)
 
     async def test_send_message_defaults_to_dm(self):
         rec = Recorder()

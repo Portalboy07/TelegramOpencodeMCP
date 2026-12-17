@@ -13,10 +13,12 @@ Tools (server name "telegram" in opencode config):
   status              pending question / inbox depth / routing summary.
 
 Inbound rules (hard limits, all dropped silently otherwise):
-  * sender id must be TELEGRAM_ALLOWED_USER_ID (the single answering user)
+  * sender id must be TELEGRAM_ALLOWED_USER_ID (the main answering user), or
+    a TELEGRAM_GROUP_ALLOWED_USER_IDS extra — extras are group-only, never DM
   * private chat must be TELEGRAM_DM_CHAT_ID (default: the allowed user id)
-  * group chat must be TELEGRAM_ALLOWED_CHAT_ID and the message must ping the
-    bot (@mention, reply to the bot, or a /command)
+    and only from the main user
+  * group chat must be TELEGRAM_ALLOWED_CHAT_ID, sender main or a group extra,
+    and the message must ping the bot (@mention, reply to the bot, /command)
 
 Config is read from the process environment and from a .env file
 (cwd/.env first, then the .env next to this script; real env vars win).
@@ -219,6 +221,17 @@ def _env_int(name: str, default: int | None) -> int | None:
     return int(v)
 
 
+def _env_int_list(name: str) -> tuple[int, ...]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return ()
+    out: list[int] = []
+    for part in re.split(r"[\s,]+", raw):
+        if part:
+            out.append(int(part))
+    return tuple(dict.fromkeys(out))
+
+
 def _env_float(name: str, default: float) -> float:
     v = os.environ.get(name)
     if v is None or v.strip() == "":
@@ -238,6 +251,7 @@ class Config:
     allowed_user_id: int
     dm_chat_id: int
     allowed_chat_id: int | None
+    group_allowed_user_ids: tuple[int, ...] = ()  # extra users allowed ONLY in the group chat (never DM)
     ask_timeout_sec: float = 0.0          # 0 = wait forever (no timeout)
     poll_timeout_sec: int = 25
     api_base: str = "https://api.telegram.org"
@@ -293,6 +307,7 @@ class Config:
             allowed_user_id=allowed_user_id,
             dm_chat_id=dm_chat_id,
             allowed_chat_id=allowed_chat_id,
+            group_allowed_user_ids=_env_int_list("TELEGRAM_GROUP_ALLOWED_USER_IDS"),
             ask_timeout_sec=_env_float("TELEGRAM_ASK_TIMEOUT_SEC", 0.0),
             poll_timeout_sec=_env_int("TELEGRAM_POLL_TIMEOUT_SEC", 25) or 25,
             api_base=api_base,
@@ -1660,7 +1675,9 @@ class Broker:
     async def handle_inbound(self, msg: Inbound) -> str:
         """Route one accepted inbound message. Returns routing tag."""
         cfg = self.config
-        if msg.user_id != cfg.allowed_user_id:
+        if msg.user_id != cfg.allowed_user_id and not (
+            msg.chat_type != "private" and msg.user_id in cfg.group_allowed_user_ids
+        ):
             return "ignored-wrong-user"
         stripped = msg.text.strip()
         first = stripped.split()[0].lower() if stripped else ""
@@ -1691,7 +1708,7 @@ class Broker:
             return "cancel-no-pending"
 
         if command == "status":
-            await self._safe_send(msg.chat_id, self.status_text())
+            await self._safe_send(msg.chat_id, self.status_text(for_chat_id=msg.chat_id))
             return "status-replied"
 
         if command == "ping":
@@ -1894,6 +1911,7 @@ class Broker:
             "allowed_user_id": cfg.allowed_user_id,
             "dm_chat_id": cfg.dm_chat_id,
             "allowed_group_chat_id": cfg.allowed_chat_id,
+            "group_allowed_user_ids": list(cfg.group_allowed_user_ids),
             "default_target": "auto (calling session's most recent inbound chat, else dm)",
             "pending_ask": (
                 {
@@ -1931,11 +1949,15 @@ class Broker:
             },
         }
 
-    def status_text(self) -> str:
+    def status_text(self, for_chat_id: int | None = None) -> str:
         s = self.status_dict()
         p = s["pending_ask"]
         if p:
-            pend = f"pending question [{p['ask_id']}] in {p['target']}: {p['question'][:200]}"
+            if for_chat_id is not None and p["chat_id"] != for_chat_id:
+                # don't leak another chat's pending question text here
+                pend = f"pending question [{p['ask_id']}] in {p['target']}"
+            else:
+                pend = f"pending question [{p['ask_id']}] in {p['target']}: {p['question'][:200]}"
         else:
             pend = "no pending question"
         return f"Agent bridge status: {pend}; inbox: {s['inbox_size']} message(s)."
@@ -1949,6 +1971,22 @@ def _is_ping(msg: dict, bot_id: int | None, bot_username: str | None) -> bool:
     text = msg.get("text") or msg.get("caption") or ""
     if bot_username and f"@{bot_username.lower()}" in text.lower():
         return True
+    # Telegram can express a mention as an entity even if the text form
+    # differs (e.g. text_mention with a user id).
+    entities = msg.get("entities") or msg.get("caption_entities") or []
+    for ent in entities:
+        if not isinstance(ent, dict):
+            continue
+        typ = ent.get("type")
+        if typ == "mention" and bot_username:
+            off, ln = ent.get("offset"), ent.get("length")
+            if isinstance(off, int) and isinstance(ln, int):
+                if text[off:off + ln].lower() == f"@{bot_username.lower()}":
+                    return True
+        elif typ == "text_mention" and bot_id is not None:
+            user = ent.get("user") or {}
+            if user.get("id") == bot_id:
+                return True
     reply = msg.get("reply_to_message") or {}
     reply_from = reply.get("from") or {}
     if bot_id is not None and reply_from.get("id") == bot_id:
@@ -1960,10 +1998,11 @@ def _is_ping(msg: dict, bot_id: int | None, bot_username: str | None) -> bool:
 
 
 def _strip_mention(text: str, bot_username: str | None) -> str:
+    """Remove only the bot's own @mention; keep mentions of other users
+    (e.g. @MartaLight) so the agent sees who the user pinged."""
     if not bot_username:
         return text
     cleaned = re.sub(rf"@{re.escape(bot_username)}\b", "", text, flags=re.IGNORECASE)
-    cleaned = re.sub(r"^(\s*@\S+)+(?=\s|$)", "", cleaned)  # leading mentions of anyone
     return cleaned.strip() or text.strip()
 
 
@@ -2041,10 +2080,13 @@ def update_to_inbound(update: dict, cfg: Config, bot_id: int | None,
         return None
     if sender.get("is_bot"):
         return None
-    if user_id != cfg.allowed_user_id:
-        log(f"ignored message from user {user_id} in chat {chat_id} (not the allowed user)")
-        return None
+    is_main_user = user_id == cfg.allowed_user_id
+    is_group_user = user_id in cfg.group_allowed_user_ids
     if chat_type == "private":
+        # group-only extra users are NOT allowed in DM (pp), only the main user
+        if not is_main_user:
+            log(f"ignored DM from user {user_id} (not the main allowed user)")
+            return None
         if chat_id != cfg.dm_chat_id:
             log(f"ignored DM from allowed user in unexpected chat {chat_id}")
             return None
@@ -2055,6 +2097,9 @@ def update_to_inbound(update: dict, cfg: Config, bot_id: int | None,
                        reply_media=reply_media, reply_text=reply_text,
                        reply_from=reply_from)
     if chat_type in {"group", "supergroup"}:
+        if not (is_main_user or is_group_user):
+            log(f"ignored group message from user {user_id} in chat {chat_id} (not an allowed group user)")
+            return None
         if cfg.allowed_chat_id is None or chat_id != cfg.allowed_chat_id:
             log(f"ignored group message in chat {chat_id} (not the allowed group)")
             return None
@@ -2086,13 +2131,14 @@ def parse_callback_query(update: dict, cfg: Config) -> CallbackQuery | None:
     data = cb.get("data") or ""
     if user_id is None or chat_id is None or not data:
         return None
-    if user_id != cfg.allowed_user_id:
-        log(f"ignored callback from user {user_id} (not the allowed user)")
-        return None
     if chat_type == "private":
-        if chat_id != cfg.dm_chat_id:
+        # group-only extra users may not use callbacks (or anything) in DM
+        if user_id != cfg.allowed_user_id or chat_id != cfg.dm_chat_id:
             return None
     elif chat_type in {"group", "supergroup"}:
+        if user_id != cfg.allowed_user_id and user_id not in cfg.group_allowed_user_ids:
+            log(f"ignored callback from user {user_id} (not an allowed group user)")
+            return None
         if cfg.allowed_chat_id is None or chat_id != cfg.allowed_chat_id:
             return None
     else:

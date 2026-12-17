@@ -198,7 +198,7 @@ Everything else is dropped silently (logged to stderr, never replied to):
 | From | Where | Rule |
 |---|---|---|
 | allowed user | DM chat | accepted, all text |
-| allowed user | configured group | accepted only on ping (@mention, reply to bot, `/command`) |
+| allowed user OR group-only user (`TELEGRAM_GROUP_ALLOWED_USER_IDS`) | configured group | accepted only on ping (@mention, reply to bot, `/command`); group-only users work **only here, never in DM** |
 | anyone else | anywhere | ignored |
 | allowed user | any other chat | ignored |
 
@@ -234,6 +234,7 @@ agent messages are formatted Telegram HTML (markdown converted).
 | `TELEGRAM_ALLOWED_USER_ID` | yes | — | The single user who may answer/ping |
 | `TELEGRAM_DM_CHAT_ID` | no | = allowed user id | DM chat; the default answer target |
 | `TELEGRAM_ALLOWED_CHAT_ID` | no | — | One group chat to listen in (ping-only) |
+| `TELEGRAM_GROUP_ALLOWED_USER_IDS` | no | — | Extra user ids allowed **only in that group** (comma-separated; never DM) |
 | `TELEGRAM_ASK_TIMEOUT_SEC` | no | `0` (forever) | Max wait for `ask_user`; per-call `timeout_sec` overrides |
 | `TELEGRAM_POLL_TIMEOUT_SEC` | no | `25` | Telegram long-poll seconds |
 | `TELEGRAM_PIN_SESSION` | no | `0` | Pin to first OpenCode sessionID seen (see caveat above) |
