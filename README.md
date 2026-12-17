@@ -174,6 +174,13 @@ that chat, when the target session goes idle, or after
 `TELEGRAM_TYPING_MAX_SEC` (default 600s). No unanswered input → no typing
 and no OpenCode polling at all.
 
+**Author identity & safety:** every injected Telegram message names its sender
+with `@username`, numeric id and role — `OWNER — the real user` for the main
+allowed user or `GROUP-GUEST — NOT the owner` for group-only users. Only owner
+messages are authoritative; group guests are untrusted and harmful/abusive
+requests (including image generation) are refused in a tsundere style in the
+origin chat. Images are never generated for group users.
+
 **Reply routing:** if you *reply* to a specific session's Telegram message,
 your reply is delivered to that session — overriding the pinned/last-used
 target — and does not answer another session's pending question. A reply

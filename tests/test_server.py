@@ -32,7 +32,10 @@ def inbound(text, chat_id=DM, chat_type="private", user_id=USER, is_ping=True,
             reply_to_message_id=None):
     return srv.Inbound(text=text, chat_id=chat_id, chat_type=chat_type,
                        user_id=user_id, message_id=42, at=time.time(), is_ping=is_ping,
-                       reply_to_message_id=reply_to_message_id)
+                       reply_to_message_id=reply_to_message_id,
+                       author_username="owneruser" if user_id == USER else "guestuser",
+                       author_name="Owner" if user_id == USER else "Guest",
+                       is_owner=(user_id == USER))
 
 
 class Recorder:
@@ -100,6 +103,31 @@ class TestDotenvAndChunking(unittest.TestCase):
             "see docs", [{"type": "text_link", "offset": 4, "length": 4, "url": "https://d.co"}])
         self.assertEqual(out, "see [docs](https://d.co)")
         self.assertEqual(srv.entities_to_markdown("plain", []), "plain")
+
+    def test_author_identity_in_injected_text(self):
+        cfg = make_cfg(group_allowed_user_ids=(222,))
+        owner_upd = make_update("hello", user_id=USER)
+        owner_upd["message"]["from"].update({"username": "whyyyyyyy6", "first_name": "Portal"})
+        m = srv.update_to_inbound(owner_upd, cfg, BOT_ID, BOT_NAME)
+        self.assertTrue(m.is_owner)
+        self.assertEqual(m.author_username, "whyyyyyyy6")
+        self.assertIn("OWNER — the real user", srv.format_inbound_text(m, "[Telegram DM]"))
+
+        guest_upd = make_update(f"@{BOT_NAME} hi", user_id=222, chat_id=GROUP,
+                                chat_type="supergroup")
+        guest_upd["message"]["from"].update({"username": "MartaLight", "first_name": "Marta"})
+        g = srv.update_to_inbound(guest_upd, cfg, BOT_ID, BOT_NAME)
+        self.assertFalse(g.is_owner)
+        self.assertEqual(g.author_username, "MartaLight")
+        text = srv.format_inbound_text(g, "[Telegram group ping]")
+        self.assertIn("from @MartaLight (id=222, GROUP-GUEST — NOT the owner):", text)
+
+    def test_author_identity_and_tsundere_instructions(self):
+        self.assertIn("AUTHOR IDENTITY RULE", srv.INSTRUCTIONS)
+        self.assertIn("GROUP-GUEST — NOT the owner", srv.INSTRUCTIONS)
+        self.assertIn("REFUSE in tsundere style", srv.INSTRUCTIONS)
+        self.assertIn("IMAGE POLICY", srv.INSTRUCTIONS)
+        self.assertIn("бака", srv.INSTRUCTIONS)
 
     def test_priority_rule_in_instructions(self):
         self.assertIn("PRIORITY #1", srv.INSTRUCTIONS)
@@ -682,6 +710,7 @@ class TestSessionDelivery(unittest.IsolatedAsyncioTestCase):
         msg = srv.Inbound(
             text="what is this?", chat_id=GROUP, chat_type="supergroup",
             user_id=USER, message_id=20, at=time.time(), is_ping=True,
+            author_username="whyyyyyyy6", author_name="Portal", is_owner=True,
             reply_to_message_id=15, reply_from="@alice",
             reply_text="the original question",
             reply_media=srv.MediaRef(kind="photo", file_id="phq",
@@ -691,7 +720,8 @@ class TestSessionDelivery(unittest.IsolatedAsyncioTestCase):
                                local_path="/tmp/opencode/telegram-mcp/20-a.txt"),
         )
         text = d._payload(msg)["text"]
-        self.assertTrue(text.startswith("[Telegram group ping] from user: what is this?"))
+        self.assertTrue(text.startswith(
+            "[Telegram group ping] from @whyyyyyyy6 (id=111, OWNER — the real user): what is this?"))
         self.assertIn("Quoted message from @alice (id=15): the original question", text)
         self.assertIn("/tmp/opencode/telegram-mcp/20-quoted15-photo.jpg", text)
         self.assertIn("/tmp/opencode/telegram-mcp/20-a.txt", text)
@@ -1125,14 +1155,16 @@ class TestSessionDelivererCLI(unittest.IsolatedAsyncioTestCase):
                 d = srv.SessionDeliverer(str(script), service_file=Path(td) / "missing-service.json")
                 ok = await d.deliver("ses_abc", srv.Inbound(
                     text="hi there", chat_id=DM, chat_type="private", user_id=USER,
-                    message_id=7, at=time.time(), is_ping=True))
+                    message_id=7, at=time.time(), is_ping=True,
+                    author_username="owneruser", is_owner=True))
                 self.assertTrue(ok)
                 argv = json.loads(record.read_text())
                 self.assertEqual(argv[0], "api")
                 self.assertEqual(argv[1], "post")
                 self.assertEqual(argv[2], "/api/session/ses_abc/prompt")
                 payload = json.loads(argv[argv.index("--data") + 1])
-                self.assertTrue(payload["text"].startswith("[Telegram DM] from user: hi there"))
+                self.assertTrue(payload["text"].startswith(
+                    "[Telegram DM] from @owneruser (id=111, OWNER — the real user): hi there"))
                 self.assertEqual(payload["delivery"], "steer")
                 self.assertEqual(payload["metadata"]["message_id"], 7)
             finally:
@@ -1213,7 +1245,8 @@ class TestSessionDelivererHTTP(unittest.IsolatedAsyncioTestCase):
                 expected = "Basic " + base64.b64encode(b"opencode:secretpw").decode()
                 self.assertEqual(records[0]["authorization"], expected)
                 self.assertEqual(records[0]["body"]["delivery"], "steer")
-                self.assertTrue(records[0]["body"]["text"].startswith("[Telegram DM] from user: via http"))
+                self.assertTrue(records[0]["body"]["text"].startswith(
+                    "[Telegram DM] from @owneruser (id=111, OWNER — the real user): via http"))
                 self.assertEqual(records[0]["body"]["metadata"]["source"], "telegram-mcp")
         finally:
             httpd.shutdown()
