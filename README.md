@@ -110,6 +110,7 @@ next to `server.py`). Real env vars win over `.env`. Never commit `.env`.
 |---|---|---|
 | `ask_user(question, target="auto", timeout_sec?)` | agent → you | Sends question, blocks until you reply **in that chat**. One pending max. No timeout unless configured. User `/cancel` cancels it. |
 | `send_message(text, target="auto")` | agent → you | Fire-and-forget reply/status/notify. Long texts are chunked at Telegram's 4096 limit. |
+| `send_file(path, target="auto", caption?)` | agent → you | Upload a local file as a Telegram document (zips, logs, images; 50MB Bot-API cap). Caption @mentions tag users. |
 | `check_inbox(max_messages=50)` | you → agent | Fallback only: drain DMs/group pings that could not be injected (delivery off / no target / repeated failure). Injected messages never enter the inbox. |
 | `wait_for_message(timeout_sec=0)` | you → agent | Blocks for the next message; `0` = forever. Returns `null` on timeout. |
 | `status` | — | Configured chats, pending question, inbox depth, delivery target, all known/active sessions. |
@@ -198,9 +199,27 @@ Everything else is dropped silently (logged to stderr, never replied to):
 
 Answers count only from `TELEGRAM_ALLOWED_USER_ID`, and only in the chat the
 question was sent to — a group ping can't accidentally answer a DM question
-(it queues for the inbox instead). Text-only v1: photos/files/edits ignored.
-Messages are sent as plain text (no Markdown parsing), so code blocks in
-agent messages arrive literally.
+(it queues for the inbox instead).
+
+**Files & tagged messages:** photos/documents (also animation/video/audio/
+sticker) sent directly — DM anytime, group when the message pings the bot
+(caption @mention or reply-to-bot) — are listed in the injected message by
+file_id; when the agent calls `download_media` they are fetched via the Bot
+API (20MB cap) to `TELEGRAM_DOWNLOAD_DIR` (default
+`/tmp/opencode/telegram-mcp/`) and the returned local path is for the
+agent's read tool; captionless photos work too, and files can answer a
+pending `ask_user`. **Downloads are LLM-decided, never automatic:** the poller never downloads
+inbound files and uses no keyword triggers. The injected text lists each
+file_id as not downloaded; the agent LLM reads the user's actual request
+in context and, only if the file is genuinely needed, calls the
+`download_media` tool with that file_id (no trigger words involved — this
+is also how a file answering a pending `ask_user` gets fetched). In a group, **reply to a message and @tag the
+bot**: the quoted original (sender, text, and its file if any) is included
+in what the session receives. Note the bot runs with Telegram privacy mode
+ON (`can_read_all_group_messages=false`), so it only ever receives pings —
+tagging a message with no reply relation can't fetch arbitrary history;
+reply+tag is the supported way. Message edits are still ignored. Outbound
+agent messages are formatted Telegram HTML (markdown converted).
 
 ## Configuration reference
 
@@ -218,6 +237,7 @@ agent messages arrive literally.
 | `TELEGRAM_TYPING` | no | `1` | Show `typing...` in DM while target session runs |
 | `TELEGRAM_TYPING_INTERVAL_SEC` | no | `4` | Typing refresh interval (Telegram typing lasts ~5s) |
 | `TELEGRAM_TYPING_MAX_SEC` | no | `600` | Safety cap on an unanswered-input typing window |
+| `TELEGRAM_DOWNLOAD_DIR` | no | `/tmp/opencode/telegram-mcp` | Where Telegram photos/documents are downloaded for the agent |
 | `TELEGRAM_BACKGROUND_ON_MESSAGE` | no | `1` | Background foreground tools (Ctrl+B) when a Telegram msg arrives mid-job |
 | `TELEGRAM_ACK_GROUP_PING` | no | `1` | Bot acks queued group pings with "queued for the agent" |
 | `TELEGRAM_ACK_DM` | no | `0` | Same ack for DMs (noisy; off by default) |

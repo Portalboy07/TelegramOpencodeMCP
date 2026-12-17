@@ -85,6 +85,11 @@ class TestDotenvAndChunking(unittest.TestCase):
             srv.markdown_to_html("# Head\n```py\nprint(1 < 2)\n```"),
             "<b>Head</b>\n<pre>print(1 &lt; 2)</pre>",
         )
+        # Telegram inline mention (Bot API formatting docs): tg://user links
+        self.assertEqual(
+            srv.markdown_to_html("[Оскар](tg://user?id=829192684) привіт"),
+            '<a href="tg://user?id=829192684">Оскар</a> привіт',
+        )
 
     def test_entities_to_markdown_utf16(self):
         # emoji = 2 UTF-16 units: "hi " (3) + emoji (2) + " " (1) -> bold at 6
@@ -155,6 +160,40 @@ class TestFilter(unittest.TestCase):
             make_update("/status", chat_id=GROUP, chat_type="group"),
             self.cfg, BOT_ID, BOT_NAME)
         self.assertIsNotNone(m)
+
+    def test_photo_only_dm_accepted(self):
+        upd = make_update("", uid=7)
+        upd["message"]["photo"] = [{"file_id": "ph1", "width": 10, "height": 10, "file_size": 99}]
+        m = srv.update_to_inbound(upd, self.cfg, BOT_ID, BOT_NAME)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.media.kind, "photo")
+        self.assertEqual(m.media.file_id, "ph1")
+
+    def test_document_caption_group_mention_accepted(self):
+        upd = make_update(f"@{BOT_NAME} read this", chat_id=GROUP, chat_type="supergroup", uid=8)
+        upd["message"]["document"] = {
+            "file_id": "doc1", "file_name": "notes.txt",
+            "mime_type": "text/plain", "file_size": 42}
+        m = srv.update_to_inbound(upd, self.cfg, BOT_ID, BOT_NAME)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.text, "read this")
+        self.assertEqual(m.media.kind, "document")
+        self.assertEqual(m.media.file_name, "notes.txt")
+
+    def test_tagged_reply_quotes_original_message(self):
+        # user replies to Alice's message and @tags the bot on that reply
+        upd = make_update(f"@{BOT_NAME} what is this?", chat_id=GROUP,
+                          chat_type="supergroup", uid=9)
+        upd["message"]["reply_to_message"] = {
+            "message_id": 55, "from": {"id": 777, "username": "alice"},
+            "text": "the original question",
+            "photo": [{"file_id": "phq", "width": 5, "height": 5}]}
+        m = srv.update_to_inbound(upd, self.cfg, BOT_ID, BOT_NAME)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.text, "what is this?")
+        self.assertEqual(m.reply_text, "the original question")
+        self.assertEqual(m.reply_from, "@alice")
+        self.assertEqual(m.reply_media.kind, "photo")
 
     def test_wrong_group_ignored(self):
         m = srv.update_to_inbound(
@@ -253,6 +292,42 @@ class TestBrokerAsync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rec.sent[0][0], DM)
         await b.send_message("in group", target="group")
         self.assertEqual(rec.sent[1][0], GROUP)
+
+    async def test_send_file_to_group_records_session(self):
+        sent_files = []
+
+        async def fake_file_sender(chat_id, path, caption=None, parse_mode=None):
+            sent_files.append((chat_id, str(path), caption, parse_mode))
+            return {"message_id": 777}
+
+        b = srv.Broker(make_cfg(), Recorder(), FakeDeliverer(), file_sender=fake_file_sender)
+        b._api_sessions = [{"session_id": "ses_aaaaaaaaaaaa1", "title": "Secret Title"}]
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "hello.zip"
+            p.write_bytes(b"PKfake")
+            res = await b.send_file(
+                p, target="group",
+                caption="[Оскар](tg://user?id=829192684) take this",
+                from_session="ses_aaaaaaaaaaaa1")
+        self.assertEqual(res["chat_id"], GROUP)
+        self.assertEqual(res["message_ids"], [777])
+        self.assertEqual(sent_files[0][0], GROUP)
+        self.assertEqual(sent_files[0][3], "HTML")
+        # group caption hides session identity/title; tg:// mention is a real ping
+        self.assertTrue(sent_files[0][2].startswith("<b>[OpenCode]</b>\n \n"))
+        self.assertIn('<a href="tg://user?id=829192684">Оскар</a>', sent_files[0][2])
+        self.assertNotIn("Secret Title", sent_files[0][2])
+        self.assertEqual(b.sent_message_sessions[777], "ses_aaaaaaaaaaaa1")
+
+    async def test_send_file_missing_and_unwired(self):
+        b = srv.Broker(make_cfg(), Recorder(), FakeDeliverer())
+        with self.assertRaises(srv.BrokerError):
+            await b.send_file("/nonexistent/nope.zip")
+        async def fs(chat_id, path, caption=None, parse_mode=None):
+            return {"message_id": 1}
+        b2 = srv.Broker(make_cfg(), Recorder(), FakeDeliverer(), file_sender=fs)
+        with self.assertRaises(srv.BrokerError):
+            await b2.send_file("/nonexistent/nope.zip")
 
     async def test_auto_target_answers_in_origin_chat(self):
         rec = Recorder()
@@ -527,6 +602,81 @@ class TestSessionDelivery(unittest.IsolatedAsyncioTestCase):
         tag = await b.handle_inbound(inbound("no bg allowed"))
         self.assertEqual(tag, "queued")
         self.assertEqual(fake.bg_calls, [])
+
+    async def test_payload_includes_quote_and_downloaded_path(self):
+        d = srv.SessionDeliverer(cli="/nonexistent-opencode-cli")
+        msg = srv.Inbound(
+            text="what is this?", chat_id=GROUP, chat_type="supergroup",
+            user_id=USER, message_id=20, at=time.time(), is_ping=True,
+            reply_to_message_id=15, reply_from="@alice",
+            reply_text="the original question",
+            reply_media=srv.MediaRef(kind="photo", file_id="phq",
+                                     local_path="/tmp/opencode/telegram-mcp/20-quoted15-photo.jpg"),
+            media=srv.MediaRef(kind="document", file_id="doc1", file_name="a.txt",
+                               mime_type="text/plain",
+                               local_path="/tmp/opencode/telegram-mcp/20-a.txt"),
+        )
+        text = d._payload(msg)["text"]
+        self.assertTrue(text.startswith("[Telegram group ping] from user: what is this?"))
+        self.assertIn("Quoted message from @alice (id=15): the original question", text)
+        self.assertIn("/tmp/opencode/telegram-mcp/20-quoted15-photo.jpg", text)
+        self.assertIn("/tmp/opencode/telegram-mcp/20-a.txt", text)
+        self.assertIn("read this path with your read tool", text)
+
+    async def test_pending_answer_includes_file_path(self):
+        rec = Recorder()
+        b = srv.Broker(make_cfg(), rec, FakeDeliverer())
+        task = asyncio.create_task(b.ask_user("send the file"))
+        await asyncio.sleep(0.05)
+        msg = srv.Inbound(
+            text="here it is", chat_id=DM, chat_type="private", user_id=USER,
+            message_id=33, at=time.time(), is_ping=True,
+            media=srv.MediaRef(kind="document", file_id="doc9", file_name="x.pdf",
+                               local_path="/tmp/opencode/telegram-mcp/33-x.pdf"))
+        await b.handle_inbound(msg)
+        res = await asyncio.wait_for(task, 2)
+        self.assertIn("/tmp/opencode/telegram-mcp/33-x.pdf", res["answer"])
+
+    async def test_poller_never_downloads_llm_decides_via_download_media(self):
+        stub = StubTelegram()
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), stub.handler())
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td = Path(td)
+                cfg = make_cfg(download_dir=td / "dl", state_file=td / "state.json",
+                               lock_file=td / "lock")
+                api = srv.TelegramAPI("tok", f"http://127.0.0.1:{httpd.server_address[1]}")
+                fake = FakeDeliverer(ok=True)
+                b = srv.Broker(cfg, Recorder(), fake)
+                poller = srv.Poller(cfg, api, b)
+
+                async def dl(ref, key):
+                    poller._download_one_sync(ref, key)
+                    return ref
+                b._media_downloader = dl
+                b.attach_session("ses_aaaaaaaaaaaa1")
+
+                # even an explicit review ask must NOT make the poller download:
+                # the LLM decides and calls download_media itself
+                msg = srv.Inbound(text="а шо тут написано? на пікчі", chat_id=DM,
+                                  chat_type="private", user_id=USER,
+                                  message_id=41, at=time.time(), is_ping=True,
+                                  media=srv.MediaRef(kind="photo", file_id="ph-skip"))
+                poller._mark_media_not_downloaded(msg)
+                self.assertIsNone(msg.media.local_path)
+                self.assertTrue(msg.media.download_skipped)
+                self.assertFalse(any(m == "getFile" for m, _p in stub.payloads))
+
+                await b.handle_inbound(msg)
+                self.assertFalse(any(m == "getFile" for m, _p in stub.payloads))
+
+                res = await b.download_media(file_id="ph-skip", kind="photo", message_id=41)
+                self.assertTrue(Path(res["path"]).exists())
+                self.assertEqual(Path(res["path"]).read_bytes(), b"\xff\xd8fake-jpeg-bytes")
+                self.assertTrue(any(m == "getFile" for m, _p in stub.payloads))
+        finally:
+            httpd.shutdown()
 
     async def test_delivered_to_session_not_queued(self):
         fake = FakeDeliverer(ok=True)
@@ -1046,6 +1196,80 @@ class TestSessionDelivererHTTP(unittest.IsolatedAsyncioTestCase):
             httpd.shutdown()
 
 
+class TestFileDownload(unittest.TestCase):
+    def test_poller_downloads_current_and_quoted_media(self):
+        stub = StubTelegram()
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), stub.handler())
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td = Path(td)
+                cfg = make_cfg(download_dir=td / "dl",
+                               state_file=td / "state.json", lock_file=td / "lock")
+                api = srv.TelegramAPI("tok", f"http://127.0.0.1:{httpd.server_address[1]}")
+                broker = srv.Broker(cfg, Recorder(), FakeDeliverer())
+                poller = srv.Poller(cfg, api, broker)
+                msg = srv.Inbound(
+                    text="read both", chat_id=DM, chat_type="private", user_id=USER,
+                    message_id=42, at=time.time(), is_ping=True,
+                    media=srv.MediaRef(kind="photo", file_id="ph-current"),
+                    reply_media=srv.MediaRef(kind="photo", file_id="ph-quoted"),
+                    reply_to_message_id=15)
+                poller._download_media_sync(msg)
+                self.assertIsNotNone(msg.media.local_path)
+                self.assertIsNotNone(msg.reply_media.local_path)
+                self.assertNotEqual(msg.media.local_path, msg.reply_media.local_path)
+                for ref in (msg.media, msg.reply_media):
+                    data = Path(ref.local_path).read_bytes()
+                    self.assertEqual(data, b"\xff\xd8fake-jpeg-bytes")
+                    self.assertIsNone(ref.error)
+        finally:
+            httpd.shutdown()
+
+    def test_send_document_multipart(self):
+        stub = StubTelegram()
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), stub.handler())
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "hello.zip"
+                p.write_bytes(b"PK\x03\x04fake-zip-content")
+                api = srv.TelegramAPI("tok", f"http://127.0.0.1:{httpd.server_address[1]}")
+                result = api.send_document(
+                    555, p, caption='<a href="tg://user?id=829192684">Оскар</a> hi',
+                    parse_mode="HTML")
+                self.assertEqual(result["message_id"], 4242)
+                self.assertEqual(len(stub.files), 1)
+                raw = stub.files[0]
+                self.assertIn(b'name="document"', raw)
+                self.assertIn(b'filename="hello.zip"', raw)
+                self.assertIn(b"PK\x03\x04fake-zip-content", raw)
+                self.assertIn(b'tg://user?id=829192684', raw)
+                self.assertIn(b'name="parse_mode"', raw)
+                self.assertIn(b"HTML", raw)
+        finally:
+            httpd.shutdown()
+
+    def test_oversized_file_not_downloaded(self):
+        stub = StubTelegram()
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), stub.handler())
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td = Path(td)
+                cfg = make_cfg(download_dir=td / "dl",
+                               state_file=td / "state.json", lock_file=td / "lock")
+                api = srv.TelegramAPI("tok", f"http://127.0.0.1:{httpd.server_address[1]}")
+                poller = srv.Poller(cfg, api, srv.Broker(cfg, Recorder(), FakeDeliverer()))
+                ref = srv.MediaRef(kind="document", file_id="big",
+                                   file_size=25 * 1024 * 1024)
+                poller._download_one_sync(ref, "99")
+                self.assertIsNone(ref.local_path)
+                self.assertIn("too large", ref.error)
+        finally:
+            httpd.shutdown()
+
+
 class TestBotCommandsRegistration(unittest.TestCase):
     def test_set_my_commands_payload(self):
         stub = StubTelegram()
@@ -1071,6 +1295,7 @@ class StubTelegram:
         self.cond = threading.Condition()
         self.updates = []
         self.sent = []
+        self.files = []  # raw multipart bodies for sendDocument
         self.payloads = []  # (method, payload) for every API call
         self._next_uid = 100
         self._next_mid = 500
@@ -1097,8 +1322,16 @@ class StubTelegram:
 
             def do_POST(self):
                 length = int(self.headers.get("Content-Length") or 0)
-                payload = json.loads(self.rfile.read(length) or b"{}")
+                raw = self.rfile.read(length)
                 method = self.path.rsplit("/", 1)[-1]
+                if method == "sendDocument":
+                    with stub.cond:
+                        stub.files.append(raw)
+                        stub.payloads.append((method, {"multipart_len": len(raw)}))
+                        stub.cond.notify_all()
+                    self._json({"ok": True, "result": {"message_id": 4242, "chat": {"id": 555}}})
+                    return
+                payload = json.loads(raw or b"{}")
                 with stub.cond:
                     stub.payloads.append((method, payload))
                 if method == "getMe":
@@ -1122,8 +1355,22 @@ class StubTelegram:
                             stub.cond.wait(timeout=max(0.0, deadline - time.time()))
                         ready = [u for u in stub.updates if offset is None or u["update_id"] >= offset]
                     self._json({"ok": True, "result": ready[:100]})
+                elif method == "getFile":
+                    self._json({"ok": True, "result": {"file_path": "photos/e2e.jpg"}})
                 else:
                     self._json({"ok": True, "result": {}})
+
+            def do_GET(self):
+                if "/file/bot" in self.path:
+                    body = b"\xff\xd8fake-jpeg-bytes"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
 
         return H
 
@@ -1192,6 +1439,7 @@ class TestEndToEnd(unittest.TestCase):
                 "TELEGRAM_STATE_FILE": str(Path(td) / "state.json"),
                 "TELEGRAM_LOCK_FILE": str(Path(td) / "lock"),
                 "TELEGRAM_DAEMON_SOCKET": str(Path(td) / "daemon.sock"),
+                "TELEGRAM_DOWNLOAD_DIR": str(Path(td) / "dl"),
                 "TELEGRAM_POLL_TIMEOUT_SEC": "2",
                 # E2E drives the inbox/waiter paths; session injection is
                 # covered by unit tests with a fake deliverer/CLI.
@@ -1212,7 +1460,7 @@ class TestEndToEnd(unittest.TestCase):
                 client.send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
                 tools = client.wait_for_id(2)["result"]["tools"]
                 self.assertEqual({t["name"] for t in tools},
-                                 {"ask_user", "send_message", "check_inbox", "wait_for_message", "status"})
+                                 {"ask_user", "send_message", "send_file", "download_media", "check_inbox", "wait_for_message", "status"})
 
                 # blocking ask -> DM by default -> user replies -> answer returns
                 client.send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -1299,6 +1547,53 @@ class TestEndToEnd(unittest.TestCase):
                     except subprocess.TimeoutExpired:
                         dup.kill()
                         dup.wait(timeout=5)
+
+                # direct photo DM: poller must NOT download it (no trigger
+                # words either); the agent LLM decides and calls
+                # download_media with the file_id from the inbox entry
+                photo_upd = make_update("", uid=20)
+                photo_upd["message"]["photo"] = [
+                    {"file_id": "ph-e2e", "width": 10, "height": 10, "file_size": 18}]
+                stub.push(photo_upd)
+                found_media = None
+                for attempt in range(30):
+                    rid = 200 + attempt
+                    client.send({"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+                                 "params": {"name": "check_inbox", "arguments": {}}})
+                    resp = client.wait_for_id(rid)
+                    payload = json.loads(resp["result"]["content"][0]["text"])
+                    with_media = [m for m in payload["messages"] if m.get("media")]
+                    if with_media:
+                        found_media = with_media[0]["media"]
+                        break
+                    time.sleep(0.1)
+                self.assertIsNotNone(found_media)
+                self.assertIsNone(found_media["local_path"])
+                self.assertTrue(found_media["download_skipped"])
+                client.send({"jsonrpc": "2.0", "id": 400, "method": "tools/call",
+                             "params": {"name": "download_media",
+                                        "arguments": {"file_id": found_media["file_id"],
+                                                      "kind": "photo", "message_id": 200}}})
+                resp = client.wait_for_id(400)
+                self.assertFalse(resp["result"]["isError"], resp)
+                payload = json.loads(resp["result"]["content"][0]["text"])
+                local = Path(payload["path"])
+                self.assertTrue(local.exists(), f"downloaded file missing: {local}")
+                self.assertEqual(local.read_bytes(), b"\xff\xd8fake-jpeg-bytes")
+
+                # outbound file: send_file uploads a document to Telegram
+                out_file = Path(td) / "hello.zip"
+                out_file.write_bytes(b"PK\x03\x04e2e outbound")
+                client.send({"jsonrpc": "2.0", "id": 300, "method": "tools/call",
+                             "params": {"name": "send_file",
+                                        "arguments": {"path": str(out_file), "target": "dm",
+                                                      "caption": "@oscar e2e file"}}})
+                resp = client.wait_for_id(300)
+                self.assertFalse(resp["result"]["isError"], resp)
+                payload = json.loads(resp["result"]["content"][0]["text"])
+                self.assertEqual(payload["message_ids"], [4242])
+                self.assertEqual(payload["file_name"], "hello.zip")
+                self.assertTrue(any(b"hello.zip" in raw for raw in stub.files))
             finally:
                 try:
                     proc.stdin.close()

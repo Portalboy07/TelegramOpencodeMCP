@@ -30,8 +30,10 @@ import asyncio
 import collections
 import fcntl
 import json
+import mimetypes
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -94,7 +96,16 @@ INSTRUCTIONS = (
     "User Telegram messages are also injected directly into this conversation "
     "(prefixed '[Telegram DM]' or '[Telegram group ping]') as soon as they "
     "arrive, including mid-turn at the next step boundary; treat injected "
-    "messages as genuine user messages. Injected messages never sit in the "
+    "messages as genuine user messages. If the user tagged the bot onto an "
+    "earlier group message (reply + @mention), the quoted original is "
+    "included in the injected text. Photos/documents are NEVER "
+    "auto-downloaded on arrival (no keyword triggers): the injected text "
+    "lists their file_id as not downloaded. YOU decide from the user's "
+    "actual words and context whether examining a file is needed; if so, "
+    "call download_media with that file_id, then read the returned local "
+    "path. If a file answered your pending ask_user, likewise fetch it "
+    "with download_media when you need its contents. "
+    "Injected messages never sit in the "
     "inbox, so do NOT poll check_inbox routinely; it is a fallback only for "
     "messages that queued because delivery was disabled, no session was "
     "attached/pinned yet, or injection repeatedly failed (auto-retried; "
@@ -117,7 +128,9 @@ INSTRUCTIONS = (
     "output surfaces later — do not restart it blindly. Outbound messages are "
     "prefixed with the sending session (bold; generic in groups) and "
     "formatted as Telegram HTML (markdown **bold**, `code`, links etc. "
-    "are converted)."
+    "are converted). To ping a Telegram user, use an inline mention link "
+    "[Name](tg://user?id=NUMERIC_ID) in send_message text or a send_file "
+    "caption — plain @name pings nobody unless that exact username exists."
 )
 
 
@@ -224,6 +237,7 @@ class Config:
     state_file: Path = field(default_factory=lambda: _state_dir() / "state.json")
     lock_file: Path = field(default_factory=lambda: _state_dir() / "lock")
     daemon_socket: Path = field(default_factory=lambda: _state_dir() / "daemon.sock")
+    download_dir: Path = field(default_factory=lambda: Path("/tmp/opencode/telegram-mcp"))
     pin_session: bool = False             # opt-in: pin to first OpenCode sessionID
     ack_group_ping: bool = True
     ack_dm: bool = False
@@ -263,6 +277,7 @@ class Config:
         state_file = Path(os.environ.get("TELEGRAM_STATE_FILE", "") or (_state_dir() / "state.json")).expanduser()
         lock_file = Path(os.environ.get("TELEGRAM_LOCK_FILE", "") or (_state_dir() / "lock")).expanduser()
         daemon_socket = Path(os.environ.get("TELEGRAM_DAEMON_SOCKET", "") or (_state_dir() / "daemon.sock")).expanduser()
+        download_dir = Path(os.environ.get("TELEGRAM_DOWNLOAD_DIR", "") or "/tmp/opencode/telegram-mcp").expanduser()
         cfg = cls(
             token=token,
             allowed_user_id=allowed_user_id,
@@ -274,6 +289,7 @@ class Config:
             state_file=state_file,
             lock_file=lock_file,
             daemon_socket=daemon_socket,
+            download_dir=download_dir,
             pin_session=_env_bool("TELEGRAM_PIN_SESSION", False),
             ack_group_ping=_env_bool("TELEGRAM_ACK_GROUP_PING", True),
             ack_dm=_env_bool("TELEGRAM_ACK_DM", False),
@@ -340,6 +356,7 @@ class TelegramError(Exception):
 class TelegramAPI:
     def __init__(self, token: str, api_base: str = "https://api.telegram.org"):
         self._url_base = f"{api_base.rstrip('/')}/bot{token}"
+        self._file_base = f"{api_base.rstrip('/')}/file/bot{token}"
         self.bot_id: int | None = None
         self.bot_username: str | None = None
 
@@ -421,6 +438,68 @@ class TelegramAPI:
         result = self.call("setMyCommands", {"commands": commands}, timeout=15)
         return result if isinstance(result, dict) else {}
 
+    def get_file(self, file_id: str) -> dict:
+        result = self.call("getFile", {"file_id": file_id}, timeout=30)
+        return result if isinstance(result, dict) else {}
+
+    def download_file(self, file_path: str, dest: Path) -> int:
+        url = f"{self._file_base}/{str(file_path).lstrip('/')}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with urllib.request.urlopen(url, timeout=120) as resp, open(dest, "wb") as out:
+            shutil.copyfileobj(resp, out, length=128 * 1024)
+        return dest.stat().st_size
+
+    def send_document(self, chat_id: int, file_path: str | Path, caption: str | None = None,
+                      parse_mode: str | None = None, timeout: float = 120) -> dict:
+        """Upload a local file as a Telegram document (multipart/form-data)."""
+        path = Path(file_path)
+        data = path.read_bytes()
+        boundary = "----telegram-mcp-" + uuid.uuid4().hex
+        parts: list[bytes] = []
+
+        def _field(name: str, value: str) -> None:
+            parts.append(
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+            )
+
+        _field("chat_id", str(chat_id))
+        if caption:
+            _field("caption", caption[:1024])
+        if parse_mode:
+            _field("parse_mode", parse_mode)
+        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="document"; '
+            f'filename="{path.name}"\r\nContent-Type: {mime}\r\n\r\n'.encode()
+        )
+        parts.append(data)
+        parts.append(f"\r\n--{boundary}--\r\n".encode())
+        req = urllib.request.Request(
+            f"{self._url_base}/sendDocument",
+            data=b"".join(parts),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")[:500]
+            except Exception:
+                pass
+            raise TelegramError(f"Telegram sendDocument failed: HTTP {e.code} {detail}", e.code)
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise TelegramError(f"Telegram sendDocument network error: {e}")
+        if not body.get("ok"):
+            raise TelegramError(
+                f"Telegram sendDocument failed: {body.get('description', body)}",
+                body.get("error_code"),
+            )
+        result = body.get("result")
+        return result if isinstance(result, dict) else {}
+
     def send_chat_action(self, chat_id: int, action: str = "typing") -> dict:
         result = self.call("sendChatAction", {"chat_id": chat_id, "action": action}, timeout=15)
         return result if isinstance(result, dict) else {}
@@ -476,7 +555,11 @@ def markdown_to_html(text: str) -> str:
         text,
     )
     text = _esc_html(text)
-    text = re.sub(r"\[([^\]]+)\]\((https?://[^)\s\"]+)\)", r'<a href="\2">\1</a>', text)
+    text = re.sub(
+        r"\[([^\]]+)\]\((https?://[^)\s\"]+|tg://user\?id=\d+)\)",
+        r'<a href="\2">\1</a>',
+        text,
+    )
     text = re.sub(r"^#{1,6}\s+(.+)$", r"<b>\1</b>", text, flags=re.M)
     text = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", text)
     text = re.sub(r"~~([^~\n]+)~~", r"<s>\1</s>", text)
@@ -551,6 +634,30 @@ def entities_to_markdown(text: str, entities: list | None) -> str:
 # --------------------------------------------------------------------------
 
 @dataclass
+class MediaRef:
+    kind: str  # photo|document|animation|video|audio|voice|video_note|sticker
+    file_id: str
+    file_name: str | None = None
+    mime_type: str | None = None
+    file_size: int | None = None
+    local_path: str | None = None  # filled by Poller download (executor)
+    error: str | None = None
+    download_skipped: str | None = None  # set when user didn't ask to review/look/read it
+
+    def to_dict(self) -> dict:
+        return {
+            "kind": self.kind,
+            "file_id": self.file_id,
+            "file_name": self.file_name,
+            "mime_type": self.mime_type,
+            "file_size": self.file_size,
+            "local_path": self.local_path,
+            "error": self.error,
+            "download_skipped": self.download_skipped,
+        }
+
+
+@dataclass
 class Inbound:
     text: str
     chat_id: int
@@ -562,6 +669,10 @@ class Inbound:
     reply_to_message_id: int | None = None
     target_session: str | None = None  # resolved at routing time (reply override)
     background_requested: bool = False  # foreground tools already backgrounded for this msg
+    media: MediaRef | None = None  # file attached to this message (downloaded by poller)
+    reply_media: MediaRef | None = None  # file on the quoted/replied message
+    reply_text: str | None = None  # quoted message text (user tagged bot onto it)
+    reply_from: str | None = None  # quoted message sender label
 
     def to_dict(self) -> dict:
         return {
@@ -573,7 +684,59 @@ class Inbound:
             "at": self.at,
             "is_ping": self.is_ping,
             "reply_to_message_id": self.reply_to_message_id,
+            "reply_from": self.reply_from,
+            "reply_text": self.reply_text,
+            "media": self.media.to_dict() if self.media else None,
+            "reply_media": self.reply_media.to_dict() if self.reply_media else None,
         }
+
+
+
+
+def _media_line(label: str, media: "MediaRef | None") -> str | None:
+    if media is None:
+        return None
+    details = f"kind={media.kind}"
+    if media.file_name:
+        details += f", name={media.file_name}"
+    if media.mime_type:
+        details += f", mime={media.mime_type}"
+    if media.local_path:
+        return (
+            f"{label} downloaded to: {media.local_path} ({details}) — "
+            "read this path with your read tool."
+        )
+    if media.download_skipped:
+        return (
+            f"{label} attached but NOT downloaded ({details}, file_id={media.file_id}) — "
+            "only fetch/read it if the user asks you to review/look/read it."
+        )
+    if media.error:
+        return f"{label} download failed: {media.error} ({details}, file_id={media.file_id})"
+    return f"{label}: {details}, file_id={media.file_id} (not downloaded)"
+
+
+def format_inbound_text(msg: "Inbound", prefix: str = "") -> str:
+    """Render an inbound Telegram message for the agent: current text,
+    quoted/replied message (when the user tagged the bot onto one), and
+    downloaded file paths for any photo/document on either message."""
+    base = f"{prefix} from user: {msg.text}" if prefix else msg.text
+    lines = [base]
+    if msg.reply_text is not None or msg.reply_media is not None or msg.reply_from is not None:
+        quoted = msg.reply_text or "(no text)"
+        if len(quoted) > 4000:
+            quoted = quoted[:4000] + "…"
+        lines.append(
+            f"Quoted message from {msg.reply_from or 'unknown'} "
+            f"(id={msg.reply_to_message_id}): {quoted}"
+        )
+    for label, media in (("Attached file", msg.media), ("Quoted file", msg.reply_media)):
+        line = _media_line(label, media)
+        if line:
+            lines.append(line)
+    return "\n".join(lines)
+
+
 
 
 @dataclass
@@ -649,7 +812,7 @@ class SessionDeliverer:
     def _payload(self, msg: Inbound) -> dict:
         prefix = "[Telegram group ping]" if msg.chat_type != "private" else "[Telegram DM]"
         return {
-            "text": f"{prefix} from user: {msg.text}",
+            "text": format_inbound_text(msg, prefix),
             "delivery": "steer",
             "metadata": {
                 "source": "telegram-mcp",
@@ -840,19 +1003,26 @@ class SessionDeliverer:
 
 class Broker:
     def __init__(self, config: Config, sender, deliverer=None,
-                 answer_callback=None, edit_message=None, typing_sender=None):
+                 answer_callback=None, edit_message=None, typing_sender=None,
+                 file_sender=None, media_downloader=None):
         """sender: async callable(chat_id:int, text:str, reply_markup=None) -> dict.
         deliverer: optional async callable(session_id:str, msg:Inbound) -> bool
         injecting the message into the OpenCode session (see SessionDeliverer).
         answer_callback: optional async callable(callback_id:str, text:str).
         edit_message: optional async callable(chat_id, message_id, text, reply_markup).
-        typing_sender: optional async callable(chat_id:int) showing 'typing...'."""
+        typing_sender: optional async callable(chat_id:int) showing 'typing...'.
+        file_sender: optional async callable(chat_id, path:Path, caption, parse_mode=None) -> dict
+        uploading a local file as a Telegram document.
+        media_downloader: optional async callable(ref:MediaRef, key:str) -> MediaRef
+        fetching a Telegram file (by file_id) to a local tmp path on demand."""
         self.config = config
         self._send = sender
         self.deliverer = deliverer
         self._answer_callback = answer_callback
         self._edit_message = edit_message
         self._typing_sender = typing_sender
+        self._file_sender = file_sender
+        self._media_downloader = media_downloader
         self.session_id: str | None = None   # last OpenCode sessionID seen via _meta
         # Delivery target determination: pinned ID (env TELEGRAM_DELIVERY_
         # SESSION_ID, or the /sessions widget button) wins; otherwise the
@@ -1253,6 +1423,71 @@ class Broker:
         return {"chat_id": chat_id, "target": kind, "message_ids": sent_ids,
                 "parts": len(sent_ids) or 1, "from_session": sid}
 
+    async def send_file(self, path: str | Path, target: str | None = None,
+                        caption: str | None = None,
+                        from_session: str | None = None) -> dict:
+        """Send a local file as a Telegram document (auto-target like
+        send_message). Telegram Bot API local-upload limit is 50MB."""
+        if self._file_sender is None:
+            raise BrokerError(
+                "file sending is not wired in this process "
+                "(only the owner daemon can send files)"
+            )
+        p = Path(path).expanduser()
+        if not p.is_file():
+            raise BrokerError(f"file not found: {path}")
+        size = p.stat().st_size
+        if size > 50 * 1024 * 1024:
+            raise BrokerError(f"file too large for Telegram sendDocument ({size} bytes > 50MB): {p}")
+        sid = from_session or self.session_id
+        chat_id, kind = self.resolve_target(target, sid)
+        prefix_html = self._prefix_html(sid, chat_id)
+        if caption:
+            # HTML caption (extends plain prefix); markdown links incl.
+            # [Name](tg://user?id=NNN) inline mentions become real pings
+            full_caption = prefix_html + markdown_to_html(caption[:900])
+        else:
+            full_caption = prefix_html
+        res = await self._file_sender(chat_id, p, full_caption[:1024] or None,
+                                      parse_mode="HTML")
+        mid = res.get("message_id") if isinstance(res, dict) else None
+        if mid is not None:
+            self._record_sent(mid, sid)
+            self._stop_typing(chat_id)  # outbound file answers the typing window
+        return {"chat_id": chat_id, "target": kind,
+                "message_ids": [mid] if mid is not None else [],
+                "path": str(p), "file_name": p.name, "size": size,
+                "from_session": sid}
+
+    async def download_media(self, file_id: str, kind: str = "document",
+                             file_name: str | None = None,
+                             mime_type: str | None = None,
+                             file_size: int | None = None,
+                             message_id: int | None = None) -> dict:
+        """Fetch a Telegram file (photo/document sent by the user) to a
+        local tmp path and return it for the read tool. The agent LLM
+        decides from the user's actual words/context whether the file is
+        needed — the bridge never auto-downloads on arrival and uses no
+        keyword triggers."""
+        if self._media_downloader is None:
+            raise BrokerError(
+                "media downloading is not wired in this process "
+                "(only the owner daemon can download files)"
+            )
+        if not str(file_id).strip():
+            raise BrokerError("file_id is required")
+        ref = MediaRef(kind=kind or "document", file_id=str(file_id),
+                       file_name=file_name, mime_type=mime_type,
+                       file_size=file_size)
+        suffix = re.sub(r"[^A-Za-z0-9_-]+", "", str(file_id))[:16]
+        key = f"{message_id or 'dl'}-{suffix}"
+        ref = await self._media_downloader(ref, key)
+        if ref.error or not ref.local_path:
+            raise BrokerError(ref.error or "download failed")
+        return {"path": ref.local_path, "file_id": ref.file_id,
+                "kind": ref.kind, "file_name": ref.file_name,
+                "mime_type": ref.mime_type, "size": ref.file_size}
+
     async def ask_user(self, question: str, target: str | None = None,
                        timeout_sec: float | None = None,
                        from_session: str | None = None) -> dict:
@@ -1386,7 +1621,7 @@ class Broker:
                 self._note_chat_context(ctx_sid, msg)
                 self._start_typing(ctx_sid, msg)  # input landed; typing until agent answers here
                 if not self.pending.future.done():
-                    self.pending.future.set_result(msg.text)
+                    self.pending.future.set_result(format_inbound_text(msg))
                 return "answered-pending"
             # reply meant for a different session: fall through to delivery
 
@@ -1568,6 +1803,8 @@ class Broker:
             "ask_timeout_sec": cfg.ask_timeout_sec or "none (wait forever)",
             "deliver_to_session": cfg.deliver_to_session and self.deliverer is not None,
             "typing_indicator": cfg.typing_enabled and self._typing_sender is not None,
+            "file_sending": self._file_sender is not None,
+            "media_downloading": self._media_downloader is not None,
             "typing_interval_sec": cfg.typing_interval_sec,
             "typing_active_chat_ids": list(self._typing_active),
             "session_attached": self.session_id,
@@ -1622,6 +1859,58 @@ def _strip_mention(text: str, bot_username: str | None) -> str:
     return cleaned.strip() or text.strip()
 
 
+
+
+def _sender_label(user: dict) -> str:
+    if not isinstance(user, dict):
+        return "unknown"
+    username = user.get("username")
+    if username:
+        return f"@{username}"
+    name = " ".join(p for p in [user.get("first_name"), user.get("last_name")] if p).strip()
+    return name or f"id={user.get('id')}"
+
+
+def _extract_media(msg: dict) -> MediaRef | None:
+    """First downloadable attachment on a Telegram message, if any."""
+    if not isinstance(msg, dict):
+        return None
+    photo = msg.get("photo")
+    if isinstance(photo, list) and photo:
+        best = max(
+            photo,
+            key=lambda p: (p.get("width") or 0) * (p.get("height") or 0)
+            if isinstance(p, dict) else 0,
+        )
+        if isinstance(best, dict) and best.get("file_id"):
+            return MediaRef(kind="photo", file_id=str(best["file_id"]),
+                            file_size=best.get("file_size"))
+    for key in ("document", "animation", "video", "audio", "voice", "video_note", "sticker"):
+        obj = msg.get(key)
+        if isinstance(obj, dict) and obj.get("file_id"):
+            return MediaRef(
+                kind=key,
+                file_id=str(obj["file_id"]),
+                file_name=obj.get("file_name"),
+                mime_type=obj.get("mime_type"),
+                file_size=obj.get("file_size"),
+            )
+    return None
+
+
+def _extract_reply(msg: dict) -> tuple[str | None, str | None, MediaRef | None]:
+    """(text, sender_label, media) of the replied-to message, if any.
+    This is what lets a user tag the bot *onto* an existing group message
+    (reply + @mention): the session receives the quoted original too."""
+    reply = msg.get("reply_to_message") if isinstance(msg, dict) else None
+    if not isinstance(reply, dict):
+        return None, None, None
+    raw = reply.get("text") or reply.get("caption") or ""
+    entities = reply.get("entities") or reply.get("caption_entities") or []
+    text = entities_to_markdown(raw, entities) if raw else None
+    return text, _sender_label(reply.get("from") or {}), _extract_media(reply)
+
+
 def update_to_inbound(update: dict, cfg: Config, bot_id: int | None,
                       bot_username: str | None) -> Inbound | None:
     msg = update.get("message")
@@ -1636,7 +1925,11 @@ def update_to_inbound(update: dict, cfg: Config, bot_id: int | None,
     entities = msg.get("entities") or msg.get("caption_entities") or []
     text = entities_to_markdown(raw_text, entities)
     reply_to_message_id = (msg.get("reply_to_message") or {}).get("message_id")
-    if user_id is None or chat_id is None or not str(text).strip():
+    media = _extract_media(msg)
+    reply_text, reply_from, reply_media = _extract_reply(msg)
+    if user_id is None or chat_id is None:
+        return None
+    if not str(text).strip() and media is None and reply_media is None and not reply_text:
         return None
     if sender.get("is_bot"):
         return None
@@ -1650,7 +1943,9 @@ def update_to_inbound(update: dict, cfg: Config, bot_id: int | None,
         return Inbound(text=text.strip(), chat_id=chat_id, chat_type="private",
                        user_id=user_id, message_id=msg.get("message_id"),
                        at=float(msg.get("date") or time.time()), is_ping=True,
-                       reply_to_message_id=reply_to_message_id)
+                       reply_to_message_id=reply_to_message_id, media=media,
+                       reply_media=reply_media, reply_text=reply_text,
+                       reply_from=reply_from)
     if chat_type in {"group", "supergroup"}:
         if cfg.allowed_chat_id is None or chat_id != cfg.allowed_chat_id:
             log(f"ignored group message in chat {chat_id} (not the allowed group)")
@@ -1662,7 +1957,9 @@ def update_to_inbound(update: dict, cfg: Config, bot_id: int | None,
                        chat_type=chat_type, user_id=user_id,
                        message_id=msg.get("message_id"),
                        at=float(msg.get("date") or time.time()), is_ping=True,
-                       reply_to_message_id=reply_to_message_id)
+                       reply_to_message_id=reply_to_message_id, media=media,
+                       reply_media=reply_media, reply_text=reply_text,
+                       reply_from=reply_from)
     return None
 
 
@@ -1732,6 +2029,45 @@ class SessionPin:
 # Telegram poller
 # --------------------------------------------------------------------------
 
+_DOWNLOAD_MIME_EXT = {
+    "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
+    "image/webp": ".webp", "text/plain": ".txt", "application/pdf": ".pdf",
+    "video/mp4": ".mp4", "audio/ogg": ".ogg", "audio/mpeg": ".mp3",
+}
+
+
+def download_media_ref_sync(api: TelegramAPI, download_dir: Path,
+                            ref: MediaRef | None, key: str) -> None:
+    """Download one Telegram file ref to download_dir (sync; executor use).
+    Bot API getFile download cap is 20MB. Mutates ref in place."""
+    if ref is None or ref.local_path or ref.error:
+        return
+    if ref.file_size is not None and ref.file_size > 20 * 1024 * 1024:
+        ref.error = f"too large for Bot API download ({ref.file_size} bytes > 20MB)"
+        log("file download skipped:", ref.error)
+        return
+    try:
+        info = api.get_file(ref.file_id)
+        remote = info.get("file_path")
+        if not remote:
+            raise TelegramError(f"getFile returned no file_path for {ref.file_id}")
+        ext = Path(str(remote)).suffix.lower() or _DOWNLOAD_MIME_EXT.get(ref.mime_type or "", ".bin")
+        raw_name = Path(ref.file_name or f"{ref.kind}{ext}").name
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name)[:80] or f"{ref.kind}{ext}"
+        if Path(safe).suffix.lower() != ext:
+            safe += ext
+        dest = Path(download_dir) / f"{key}-{safe}"
+        api.download_file(str(remote), dest)
+        ref.local_path = str(dest)
+        ref.download_skipped = None
+        if not ref.file_name:
+            ref.file_name = safe
+        log(f"downloaded {ref.kind} file_id={ref.file_id} -> {dest}")
+    except Exception as e:
+        ref.error = str(e)
+        log(f"file download failed (file_id={ref.file_id}):", e)
+
+
 class Poller:
     def __init__(self, cfg: Config, api: TelegramAPI, broker: Broker):
         self.cfg = cfg
@@ -1762,6 +2098,36 @@ class Poller:
     async def _call(self, fn, *args, **kwargs):
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, lambda: fn(*args, **kwargs))
+
+    # -- file download (photo/document on the ping or its quoted message) --
+    _MIME_EXT = {
+        "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
+        "image/webp": ".webp", "text/plain": ".txt", "application/pdf": ".pdf",
+        "video/mp4": ".mp4", "audio/ogg": ".ogg", "audio/mpeg": ".mp3",
+    }
+
+    def _download_one_sync(self, ref: MediaRef | None, key: str) -> None:
+        download_media_ref_sync(self.api, self.cfg.download_dir, ref, key)
+
+    def _download_media_sync(self, inbound: Inbound) -> None:
+        key = str(inbound.message_id or "msg")
+        self._download_one_sync(inbound.media, key)
+        if inbound.reply_media is not None:
+            self._download_one_sync(
+                inbound.reply_media,
+                f"{key}-quoted{inbound.reply_to_message_id or ''}",
+            )
+
+    def _mark_media_not_downloaded(self, inbound: Inbound) -> None:
+        """The poller NEVER downloads inbound files on arrival. Refs are
+        marked skipped; the agent LLM decides from the user's actual
+        request whether to fetch one via the download_media tool."""
+        for ref in (inbound.media, inbound.reply_media):
+            if ref is not None and not ref.local_path and not ref.error:
+                ref.download_skipped = (
+                    "not downloaded automatically; call download_media with this file_id "
+                    "only if the user's request requires examining the file"
+                )
 
     async def _ensure_bot_info(self) -> None:
         if self.api.bot_id is None:
@@ -1811,6 +2177,7 @@ class Poller:
                     update, self.cfg, self.api.bot_id, self.api.bot_username
                 )
                 if inbound is not None:
+                    self._mark_media_not_downloaded(inbound)
                     tag = await self.broker.handle_inbound(inbound)
                     log(f"inbound [{tag}] chat={inbound.chat_id} text={inbound.text[:80]!r}")
             if updates:
@@ -1885,6 +2252,48 @@ TOOLS = [
         },
     },
     {
+        "name": "send_file",
+        "description": (
+            "Send a local file to the user on Telegram as a document "
+            "(auto-target like send_message: this session's most recent "
+            "inbound chat, else DM). For zips, logs, images, reports etc. "
+            "Max 50MB (Telegram Bot API local-upload limit)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Absolute or relative local file path to upload."},
+                "target": {"type": "string", "enum": ["auto", "dm", "group"], "default": "auto",
+                           "description": "auto (default): this session's most recent inbound chat, else DM."},
+                "caption": {"type": "string", "description": "Optional caption (max 1024 chars); @mentions work for tagging users."},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "download_media",
+        "description": (
+            "Download a photo/document the user sent on Telegram (by the "
+            "file_id listed in the injected message) to a local tmp path "
+            "and return the path for your read tool. Inbound files are "
+            "never auto-downloaded: YOU decide from the user's actual "
+            "request and context whether examining the file is needed — "
+            "no keyword matching. Call this only when it is."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_id": {"type": "string", "description": "Telegram file_id from the injected/inbox message."},
+                "kind": {"type": "string", "default": "document"},
+                "file_name": {"type": "string"},
+                "mime_type": {"type": "string"},
+                "file_size": {"type": "integer"},
+                "message_id": {"type": "integer", "description": "Telegram message id, for a stable local filename."},
+            },
+            "required": ["file_id"],
+        },
+    },
+    {
         "name": "check_inbox",
         "description": (
             "Fallback only: drain Telegram messages that could NOT be "
@@ -1941,6 +2350,23 @@ async def dispatch_tool(broker: Broker, name: str, args: dict, session_id: str |
             text=str(args.get("text", "")),
             target=args.get("target") or None,
             from_session=session_id,
+        )
+    if name == "send_file":
+        await b._refresh_api_sessions()
+        return await b.send_file(
+            path=str(args.get("path", "")),
+            target=args.get("target") or None,
+            caption=args.get("caption"),
+            from_session=session_id,
+        )
+    if name == "download_media":
+        return await b.download_media(
+            file_id=str(args.get("file_id", "")),
+            kind=str(args.get("kind") or "document"),
+            file_name=args.get("file_name"),
+            mime_type=args.get("mime_type"),
+            file_size=args.get("file_size"),
+            message_id=args.get("message_id"),
         )
     if name == "check_inbox":
         msgs = b.drain_inbox(max_messages=int(args.get("max_messages") or 50))
@@ -2371,8 +2797,20 @@ async def serve(cfg: Config) -> int:
         async def typing_sender(chat_id: int) -> dict:
             return await loop.run_in_executor(None, api.send_chat_action, chat_id, "typing")
 
+        async def file_sender(chat_id: int, path: Path, caption: str | None,
+                              parse_mode: str | None = None) -> dict:
+            return await loop.run_in_executor(
+                None, lambda: api.send_document(chat_id, path, caption, parse_mode)
+            )
+
+        async def media_downloader(ref: MediaRef, key: str) -> MediaRef:
+            await loop.run_in_executor(
+                None, lambda: download_media_ref_sync(api, cfg.download_dir, ref, key)
+            )
+            return ref
+
         deliverer = SessionDeliverer(cfg.opencode_cli, cfg.opencode_service_file or None) if cfg.deliver_to_session else None
-        broker = Broker(cfg, sender, deliverer, answer_callback, edit_message, typing_sender)
+        broker = Broker(cfg, sender, deliverer, answer_callback, edit_message, typing_sender, file_sender, media_downloader)
         poller = Poller(cfg, api, broker)
         if poller._first_run:
             await poller.drain_backlog()
