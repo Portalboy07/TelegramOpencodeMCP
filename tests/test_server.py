@@ -1270,6 +1270,67 @@ class TestFileDownload(unittest.TestCase):
             httpd.shutdown()
 
 
+class TestGithubUpdateCheck(unittest.TestCase):
+    def _server(self, records):
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                records.append({"path": self.path,
+                                "authorization": self.headers.get("Authorization")})
+                body = json.dumps({
+                    "sha": "abc123remote",
+                    "commit": {"message": "fix thing\n\nbody",
+                               "author": {"date": "2026-12-17T00:00:00Z"}},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return httpd
+
+    def test_up_to_date_and_available(self):
+        records = []
+        httpd = self._server(records)
+        try:
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            same = srv.check_github_update_sync(
+                "Portalboy07/TelegramOpencodeMCP", "main", token="tok123",
+                api_base=base, local_sha="abc123remote")
+            self.assertEqual(same["status"], "up_to_date")
+            self.assertEqual(same["remote_message"], "fix thing")
+            self.assertEqual(records[-1]["path"],
+                             "/repos/Portalboy07/TelegramOpencodeMCP/commits/main")
+            self.assertEqual(records[-1]["authorization"], "Bearer tok123")
+            diff = srv.check_github_update_sync(
+                "Portalboy07/TelegramOpencodeMCP", "main",
+                api_base=base, local_sha="oldlocalsha")
+            self.assertEqual(diff["status"], "update_available")
+        finally:
+            httpd.shutdown()
+
+    def test_unknown_local_and_error(self):
+        records = []
+        httpd = self._server(records)
+        try:
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            unknown = srv.check_github_update_sync(
+                "Portalboy07/TelegramOpencodeMCP", "main", api_base=base, local_sha=None)
+            self.assertEqual(unknown["status"], "unknown_local")
+            self.assertEqual(unknown["remote_sha"], "abc123remote")
+        finally:
+            httpd.shutdown()
+        err = srv.check_github_update_sync(
+            "Portalboy07/TelegramOpencodeMCP", "main",
+            api_base="http://127.0.0.1:1", local_sha=None)
+        self.assertEqual(err["status"], "error")
+        self.assertTrue(err["error"])
+
+
 class TestBotCommandsRegistration(unittest.TestCase):
     def test_set_my_commands_payload(self):
         stub = StubTelegram()
@@ -1460,7 +1521,7 @@ class TestEndToEnd(unittest.TestCase):
                 client.send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
                 tools = client.wait_for_id(2)["result"]["tools"]
                 self.assertEqual({t["name"] for t in tools},
-                                 {"ask_user", "send_message", "send_file", "download_media", "check_inbox", "wait_for_message", "status"})
+                                 {"ask_user", "send_message", "send_file", "download_media", "check_inbox", "wait_for_message", "check_update", "status"})
 
                 # blocking ask -> DM by default -> user replies -> answer returns
                 client.send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",

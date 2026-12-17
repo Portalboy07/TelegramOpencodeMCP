@@ -113,6 +113,7 @@ next to `server.py`). Real env vars win over `.env`. Never commit `.env`.
 | `send_file(path, target="auto", caption?)` | agent → you | Upload a local file as a Telegram document (zips, logs, images; 50MB Bot-API cap). Caption @mentions tag users. |
 | `check_inbox(max_messages=50)` | you → agent | Fallback only: drain DMs/group pings that could not be injected (delivery off / no target / repeated failure). Injected messages never enter the inbox. |
 | `wait_for_message(timeout_sec=0)` | you → agent | Blocks for the next message; `0` = forever. Returns `null` on timeout. |
+| `check_update` | — | Compare local git HEAD (server.py dir) with the GitHub branch tip: `up_to_date` / `update_available` / `unknown_local` (zip installs) / `error`. Read-only. |
 | `status` | — | Configured chats, pending question, inbox depth, delivery target, all known/active sessions. |
 
 Outbound default is `target="auto"` (per-session chat context): the bridge
@@ -238,6 +239,8 @@ agent messages are formatted Telegram HTML (markdown converted).
 | `TELEGRAM_TYPING_INTERVAL_SEC` | no | `4` | Typing refresh interval (Telegram typing lasts ~5s) |
 | `TELEGRAM_TYPING_MAX_SEC` | no | `600` | Safety cap on an unanswered-input typing window |
 | `TELEGRAM_DOWNLOAD_DIR` | no | `/tmp/opencode/telegram-mcp` | Where Telegram photos/documents are downloaded for the agent |
+| `TELEGRAM_GITHUB_REPO` / `TELEGRAM_GITHUB_BRANCH` | no | `Portalboy07/TelegramOpencodeMCP` / `main` | Repo/branch `check_update` compares against |
+| `GITHUB_TOKEN` / `GH_TOKEN` | no | — | Optional token for private-repo update checks (never commit it) |
 | `TELEGRAM_BACKGROUND_ON_MESSAGE` | no | `1` | Background foreground tools (Ctrl+B) when a Telegram msg arrives mid-job |
 | `TELEGRAM_ACK_GROUP_PING` | no | `1` | Bot acks queued group pings with "queued for the agent" |
 | `TELEGRAM_ACK_DM` | no | `0` | Same ack for DMs (noisy; off by default) |

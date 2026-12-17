@@ -40,6 +40,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
@@ -130,7 +131,10 @@ INSTRUCTIONS = (
     "formatted as Telegram HTML (markdown **bold**, `code`, links etc. "
     "are converted). To ping a Telegram user, use an inline mention link "
     "[Name](tg://user?id=NUMERIC_ID) in send_message text or a send_file "
-    "caption — plain @name pings nobody unless that exact username exists."
+    "caption — plain @name pings nobody unless that exact username exists. "
+    "check_update compares this install's git HEAD with the GitHub branch "
+    "tip; never auto-apply an update — ask in the origin channel first, "
+    "preserve .env (gitignored), run tests, and reload the MCP server."
 )
 
 
@@ -238,6 +242,9 @@ class Config:
     lock_file: Path = field(default_factory=lambda: _state_dir() / "lock")
     daemon_socket: Path = field(default_factory=lambda: _state_dir() / "daemon.sock")
     download_dir: Path = field(default_factory=lambda: Path("/tmp/opencode/telegram-mcp"))
+    github_repo: str = "Portalboy07/TelegramOpencodeMCP"
+    github_branch: str = "main"
+    github_token: str = ""  # GITHUB_TOKEN/GH_TOKEN env; only needed for private repos
     pin_session: bool = False             # opt-in: pin to first OpenCode sessionID
     ack_group_ping: bool = True
     ack_dm: bool = False
@@ -290,6 +297,9 @@ class Config:
             lock_file=lock_file,
             daemon_socket=daemon_socket,
             download_dir=download_dir,
+            github_repo=os.environ.get("TELEGRAM_GITHUB_REPO", "Portalboy07/TelegramOpencodeMCP").strip() or "Portalboy07/TelegramOpencodeMCP",
+            github_branch=os.environ.get("TELEGRAM_GITHUB_BRANCH", "main").strip() or "main",
+            github_token=(os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip(),
             pin_session=_env_bool("TELEGRAM_PIN_SESSION", False),
             ack_group_ping=_env_bool("TELEGRAM_ACK_GROUP_PING", True),
             ack_dm=_env_bool("TELEGRAM_ACK_DM", False),
@@ -1001,6 +1011,88 @@ class SessionDeliverer:
         return await self.deliver(session_id, msg)
 
 
+def check_github_update_sync(
+    repo: str,
+    branch: str = "main",
+    token: str = "",
+    api_base: str = "https://api.github.com",
+    local_dir: str | Path | None = None,
+    local_sha: str | None = None,
+) -> dict:
+    """Compare local git HEAD (in local_dir, usually server.py's directory)
+    with the branch tip on GitHub. Pure sync helper (executor use).
+    Never raises: errors are reported in the returned dict."""
+    result: dict = {
+        "repo": repo,
+        "branch": branch,
+        "checked_at": time.time(),
+        "status": "unknown",
+        "local_sha": local_sha,
+        "remote_sha": None,
+        "remote_message": None,
+        "remote_date": None,
+        "error": None,
+        "via": "rest",
+    }
+    if result["local_sha"] is None and local_dir is not None:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(local_dir), "rev-parse", "HEAD"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                result["local_sha"] = proc.stdout.strip()
+        except Exception:
+            pass
+    url = (
+        f"{api_base.rstrip('/')}/repos/{urllib.parse.quote(repo, safe='/')}"
+        f"/commits/{urllib.parse.quote(branch, safe='/')}"
+    )
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"telegram-mcp/{SERVER_VERSION}",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        data = None
+        # Private-repo fallback: the locally authenticated gh CLI (no token
+        # needs to be exported into this process's environment).
+        if api_base.rstrip("/") == "https://api.github.com":
+            try:
+                proc = subprocess.run(
+                    ["gh", "api", f"repos/{repo}/commits/{branch}"],
+                    capture_output=True, text=True, timeout=20,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    data = json.loads(proc.stdout)
+                    result["via"] = "gh-cli"
+            except Exception:
+                data = None
+        if data is None:
+            result["status"] = "error"
+            result["error"] = str(e)
+            if result["local_sha"]:
+                result["status"] = "unknown_local"
+                result["error"] = None
+            return result
+    remote_sha = data.get("sha")
+    commit = data.get("commit") or {}
+    result["remote_sha"] = remote_sha
+    result["remote_message"] = (commit.get("message") or "").splitlines()[0] if commit.get("message") else None
+    author = commit.get("author") or {}
+    result["remote_date"] = author.get("date")
+    if result["local_sha"] and remote_sha:
+        result["status"] = "up_to_date" if result["local_sha"] == remote_sha else "update_available"
+    else:
+        result["status"] = "unknown_local"
+    return result
+
+
 class Broker:
     def __init__(self, config: Config, sender, deliverer=None,
                  answer_callback=None, edit_message=None, typing_sender=None,
@@ -1488,6 +1580,17 @@ class Broker:
                 "kind": ref.kind, "file_name": ref.file_name,
                 "mime_type": ref.mime_type, "size": ref.file_size}
 
+    async def check_update(self) -> dict:
+        """Compare this install's git HEAD with the GitHub branch tip.
+        Local dir = server.py's directory (the repo root for git installs;
+        zip installs without .git report unknown_local)."""
+        loop = asyncio.get_running_loop()
+        local_dir = Path(__file__).resolve().parent
+        repo, branch, token = self.config.github_repo, self.config.github_branch, self.config.github_token
+        return await loop.run_in_executor(
+            None, lambda: check_github_update_sync(repo, branch, token, local_dir=local_dir)
+        )
+
     async def ask_user(self, question: str, target: str | None = None,
                        timeout_sec: float | None = None,
                        from_session: str | None = None) -> dict:
@@ -1805,6 +1908,8 @@ class Broker:
             "typing_indicator": cfg.typing_enabled and self._typing_sender is not None,
             "file_sending": self._file_sender is not None,
             "media_downloading": self._media_downloader is not None,
+            "update_repo": cfg.github_repo,
+            "update_branch": cfg.github_branch,
             "typing_interval_sec": cfg.typing_interval_sec,
             "typing_active_chat_ids": list(self._typing_active),
             "session_attached": self.session_id,
@@ -2324,6 +2429,17 @@ TOOLS = [
         },
     },
     {
+        "name": "check_update",
+        "description": (
+            "Check GitHub for a newer commit than this install (local git "
+            "HEAD in server.py's directory vs the configured repo/branch "
+            "tip). Returns up_to_date / update_available / unknown_local "
+            "(zip installs without .git) / error with both SHAs. Does not "
+            "download or apply anything."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
         "name": "status",
         "description": "Report bridge state: configured chats, pending question, inbox depth.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -2376,6 +2492,8 @@ async def dispatch_tool(broker: Broker, name: str, args: dict, session_id: str |
             timeout_sec=float(args.get("timeout_sec") or 0), from_session=session_id
         )
         return {"message": msg}
+    if name == "check_update":
+        return await b.check_update()
     if name == "status":
         await b._refresh_api_sessions()
         return b.status_dict()

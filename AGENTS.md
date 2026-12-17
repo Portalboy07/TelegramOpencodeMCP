@@ -173,6 +173,27 @@ IDs are negative).
 - Commands (owner only, registered via `setMyCommands`): `/sessions`,
   `/status`, `/cancel`, `/ping`, `/help`.
 
+
+## Update protocol (in-code `check_update`)
+
+The server itself can check GitHub: call the `check_update` MCP tool — it
+compares this install's local git HEAD (`git rev-parse HEAD` in server.py's
+directory) with the configured repo/branch tip
+(`TELEGRAM_GITHUB_REPO`/`TELEGRAM_GITHUB_BRANCH`, default
+`Portalboy07/TelegramOpencodeMCP`/`main`; `GITHUB_TOKEN` env only for
+private repos) and returns `up_to_date` / `update_available` /
+`unknown_local` (zip installs without `.git`) / `error` with both SHAs.
+It never downloads or applies anything.
+
+When `check_update` reports `update_available` (or the user asks to
+update): ask in the **origin channel** first (question box in OpenCode,
+`ask_user` on Telegram) — never auto-apply. On approval: `git pull
+--ff-only` in the repo dir (`.env` is gitignored/untracked and survives;
+verify `git ls-files` never lists it), run the full test suite, reload the
+MCP server (config-watch reconnect / codemode flip), then verify with
+`status` + `check_update` again. Zip installs: replace source files from
+the new archive **except** keep the existing `.env` untouched.
+
 ## Development
 
 ```sh
