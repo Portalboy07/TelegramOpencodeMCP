@@ -1,0 +1,1316 @@
+"""Unit + end-to-end (stub Telegram HTTP) tests. Run: python3 -m unittest discover -s tests -v"""
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import server as srv
+
+USER = 111
+DM = 111
+GROUP = -100555
+BOT_ID = 999
+BOT_NAME = "testbot"
+
+
+def make_cfg(**kw):
+    base = dict(token="test-token", allowed_user_id=USER, dm_chat_id=DM,
+                allowed_chat_id=GROUP)
+    base.update(kw)
+    return srv.Config(**base)
+
+
+def inbound(text, chat_id=DM, chat_type="private", user_id=USER, is_ping=True,
+            reply_to_message_id=None):
+    return srv.Inbound(text=text, chat_id=chat_id, chat_type=chat_type,
+                       user_id=user_id, message_id=42, at=time.time(), is_ping=is_ping,
+                       reply_to_message_id=reply_to_message_id)
+
+
+class Recorder:
+    def __init__(self):
+        self.sent = []  # (chat_id, text, reply_markup)
+        self.parse_modes = []
+
+    async def __call__(self, chat_id, text, reply_markup=None, parse_mode=None):
+        self.sent.append((chat_id, text, reply_markup))
+        self.parse_modes.append(parse_mode)
+        return {"message_id": len(self.sent)}
+
+
+def make_update(text, user_id=USER, chat_id=DM, chat_type="private", uid=1, reply_bot=False):
+    msg = {
+        "message_id": uid * 10,
+        "date": 1700000000,
+        "from": {"id": user_id, "is_bot": False, "first_name": "U"},
+        "chat": {"id": chat_id, "type": chat_type},
+        "text": text,
+    }
+    if reply_bot:
+        msg["reply_to_message"] = {"from": {"id": BOT_ID, "is_bot": True}}
+    return {"update_id": uid, "message": msg}
+
+
+class TestDotenvAndChunking(unittest.TestCase):
+    def test_parse_dotenv(self):
+        parsed = srv.parse_dotenv(
+            'A=1\n# comment\nexport B="two words"\nC=three # trailing\nD=\'x\'\nEMPTY=\nNOEQUALS\n'
+        )
+        self.assertEqual(parsed["A"], "1")
+        self.assertEqual(parsed["B"], "two words")
+        self.assertEqual(parsed["C"], "three")
+        self.assertEqual(parsed["D"], "x")
+        self.assertEqual(parsed["EMPTY"], "")
+
+    def test_chunking(self):
+        chunks = srv.chunk_text("word " * 2000)
+        self.assertTrue(all(len(c) <= 4096 for c in chunks))
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual(srv.chunk_text("short"), ["short"])
+
+    def test_markdown_to_html(self):
+        self.assertEqual(
+            srv.markdown_to_html("**bold** `x **y**` <b>tag</b> [link](https://ex.com) ~~gone~~ *it*"),
+            '<b>bold</b> <code>x **y**</code> &lt;b&gt;tag&lt;/b&gt; <a href="https://ex.com">link</a> <s>gone</s> <i>it</i>',
+        )
+        self.assertEqual(
+            srv.markdown_to_html("# Head\n```py\nprint(1 < 2)\n```"),
+            "<b>Head</b>\n<pre>print(1 &lt; 2)</pre>",
+        )
+
+    def test_entities_to_markdown_utf16(self):
+        # emoji = 2 UTF-16 units: "hi " (3) + emoji (2) + " " (1) -> bold at 6
+        out = srv.entities_to_markdown(
+            "hi 😀 bold end", [{"type": "bold", "offset": 6, "length": 4}])
+        self.assertEqual(out, "hi 😀 **bold** end")
+        out = srv.entities_to_markdown(
+            "see docs", [{"type": "text_link", "offset": 4, "length": 4, "url": "https://d.co"}])
+        self.assertEqual(out, "see [docs](https://d.co)")
+        self.assertEqual(srv.entities_to_markdown("plain", []), "plain")
+
+    def test_priority_rule_in_instructions(self):
+        self.assertIn("PRIORITY #1", srv.INSTRUCTIONS)
+        self.assertIn("ONLY IF", srv.INSTRUCTIONS)
+        self.assertIn("requires an answer or", srv.INSTRUCTIONS)
+        self.assertIn("NOT regardless", srv.INSTRUCTIONS)
+        self.assertIn("no-action", srv.INSTRUCTIONS)
+        self.assertIn("callback", srv.INSTRUCTIONS)
+        self.assertNotIn("ALWAYS ANSWER TELEGRAM FIRST", srv.INSTRUCTIONS)
+
+    def test_origin_rule_in_instructions(self):
+        self.assertIn("ORIGIN RULE", srv.INSTRUCTIONS)
+        self.assertIn("[Telegram DM]", srv.INSTRUCTIONS)
+        self.assertIn("typed ", srv.INSTRUCTIONS)
+        self.assertIn("directly in OpenCode", srv.INSTRUCTIONS)
+        self.assertIn("do NOT send a Telegram ack/update", srv.INSTRUCTIONS)
+        self.assertIn("SINGLE-ANSWER RULE", srv.INSTRUCTIONS)
+        self.assertIn("exactly one channel", srv.INSTRUCTIONS)
+        self.assertIn("do NOT restate", srv.INSTRUCTIONS)
+        self.assertIn("finalization", srv.INSTRUCTIONS)
+        self.assertIn("completion/final message", srv.INSTRUCTIONS)
+
+
+class TestFilter(unittest.TestCase):
+    def setUp(self):
+        self.cfg = make_cfg()
+
+    def test_allowed_dm_accepted(self):
+        m = srv.update_to_inbound(make_update("hello"), self.cfg, BOT_ID, BOT_NAME)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.text, "hello")
+
+    def test_wrong_user_ignored(self):
+        m = srv.update_to_inbound(make_update("hello", user_id=222), self.cfg, BOT_ID, BOT_NAME)
+        self.assertIsNone(m)
+
+    def test_group_non_ping_ignored(self):
+        m = srv.update_to_inbound(
+            make_update("just chatting", chat_id=GROUP, chat_type="supergroup"),
+            self.cfg, BOT_ID, BOT_NAME)
+        self.assertIsNone(m)
+
+    def test_group_mention_ping_accepted_and_stripped(self):
+        m = srv.update_to_inbound(
+            make_update(f"@{BOT_NAME} what is the status?", chat_id=GROUP, chat_type="supergroup"),
+            self.cfg, BOT_ID, BOT_NAME)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.text, "what is the status?")
+
+    def test_group_reply_to_bot_ping_accepted(self):
+        m = srv.update_to_inbound(
+            make_update("and then?", chat_id=GROUP, chat_type="group", reply_bot=True),
+            self.cfg, BOT_ID, BOT_NAME)
+        self.assertIsNotNone(m)
+
+    def test_group_command_ping_accepted(self):
+        m = srv.update_to_inbound(
+            make_update("/status", chat_id=GROUP, chat_type="group"),
+            self.cfg, BOT_ID, BOT_NAME)
+        self.assertIsNotNone(m)
+
+    def test_wrong_group_ignored(self):
+        m = srv.update_to_inbound(
+            make_update(f"@{BOT_NAME} hi", chat_id=-999, chat_type="supergroup"),
+            self.cfg, BOT_ID, BOT_NAME)
+        self.assertIsNone(m)
+
+    def test_group_ignored_when_not_configured(self):
+        cfg = make_cfg(allowed_chat_id=None)
+        m = srv.update_to_inbound(
+            make_update(f"@{BOT_NAME} hi", chat_id=GROUP, chat_type="supergroup"),
+            cfg, BOT_ID, BOT_NAME)
+        self.assertIsNone(m)
+
+
+class TestTargets(unittest.TestCase):
+    def test_default_dm_and_group_and_rejects_others(self):
+        b = srv.Broker(make_cfg(), Recorder())
+        self.assertEqual(b.resolve_target(None), (DM, "dm"))
+        self.assertEqual(b.resolve_target("dm"), (DM, "dm"))
+        self.assertEqual(b.resolve_target("group"), (GROUP, "group"))
+        with self.assertRaises(srv.BrokerError):
+            b.resolve_target("12345")
+        with self.assertRaises(srv.BrokerError):
+            b.resolve_target("somewhere-else")
+
+    def test_group_target_requires_config(self):
+        b = srv.Broker(make_cfg(allowed_chat_id=None), Recorder())
+        with self.assertRaises(srv.BrokerError):
+            b.resolve_target("group")
+
+
+class TestBrokerAsync(unittest.IsolatedAsyncioTestCase):
+    async def test_ask_resolves_on_dm_reply_default_dm(self):
+        rec = Recorder()
+        b = srv.Broker(make_cfg(), rec)
+        task = asyncio.create_task(b.ask_user("deploy now?"))
+        await asyncio.sleep(0.05)
+        self.assertEqual(rec.sent[0][0], DM)
+        self.assertIn("deploy now?", rec.sent[0][1])
+        tag = await b.handle_inbound(inbound("yes, go"))
+        self.assertEqual(tag, "answered-pending")
+        res = await asyncio.wait_for(task, 2)
+        self.assertEqual(res["answer"], "yes, go")
+        self.assertEqual(res["target"], "dm")
+        self.assertIsNone(b.pending)
+
+    async def test_group_message_does_not_answer_dm_question(self):
+        rec = Recorder()
+        b = srv.Broker(make_cfg(), rec)
+        task = asyncio.create_task(b.ask_user("dm question"))
+        await asyncio.sleep(0.05)
+        tag = await b.handle_inbound(inbound("ping from group", chat_id=GROUP, chat_type="supergroup"))
+        self.assertEqual(tag, "queued")
+        await b.handle_inbound(inbound("the real answer"))
+        res = await asyncio.wait_for(task, 2)
+        self.assertEqual(res["answer"], "the real answer")
+        self.assertEqual([m["text"] for m in b.drain_inbox()], ["ping from group"])
+
+    async def test_second_pending_ask_rejected(self):
+        b = srv.Broker(make_cfg(), Recorder())
+        task = asyncio.create_task(b.ask_user("first"))
+        await asyncio.sleep(0.05)
+        with self.assertRaises(srv.BrokerError):
+            await b.ask_user("second")
+        await b.handle_inbound(inbound("answer"))
+        await asyncio.wait_for(task, 2)
+
+    async def test_cancel_command_cancels_pending(self):
+        b = srv.Broker(make_cfg(), Recorder())
+        task = asyncio.create_task(b.ask_user("q?"))
+        await asyncio.sleep(0.05)
+        tag = await b.handle_inbound(inbound("/cancel"))
+        self.assertEqual(tag, "cancelled-pending")
+        with self.assertRaises(srv.BrokerError):
+            await asyncio.wait_for(task, 2)
+
+    async def test_ask_timeout_clears_pending_then_reply_queued(self):
+        b = srv.Broker(make_cfg(), Recorder())
+        with self.assertRaises(srv.BrokerError):
+            await b.ask_user("q?", timeout_sec=0.2)
+        self.assertIsNone(b.pending)
+        tag = await b.handle_inbound(inbound("too late"))
+        self.assertEqual(tag, "queued")
+
+    async def test_wrong_user_never_answers_nor_queues(self):
+        b = srv.Broker(make_cfg(), Recorder())
+        tag = await b.handle_inbound(inbound("fake", user_id=222))
+        self.assertEqual(tag, "ignored-wrong-user")
+        self.assertEqual(b.drain_inbox(), [])
+
+    async def test_send_message_defaults_to_dm(self):
+        rec = Recorder()
+        b = srv.Broker(make_cfg(), rec)
+        await b.send_message("build finished")
+        self.assertEqual(rec.sent[0][0], DM)
+        await b.send_message("in group", target="group")
+        self.assertEqual(rec.sent[1][0], GROUP)
+
+    async def test_auto_target_answers_in_origin_chat(self):
+        rec = Recorder()
+        fake = FakeDeliverer(ok=True)
+        b = srv.Broker(make_cfg(), rec, fake)
+        b.attach_session("ses_aaaaaaaaaaaa1")
+        # group ping arrives -> context for A becomes group
+        await b.handle_inbound(inbound("ping from group", chat_id=GROUP, chat_type="supergroup"))
+        await b.send_message("answer in group", from_session="ses_aaaaaaaaaaaa1")
+        self.assertEqual(rec.sent[-1][0], GROUP)
+        # explicit target overrides context
+        await b.send_message("forced dm", target="dm", from_session="ses_aaaaaaaaaaaa1")
+        self.assertEqual(rec.sent[-1][0], DM)
+        # another session without context still defaults DM (no cross-spam)
+        await b.send_message("from B", from_session="ses_bbbbbbbbbbbb2")
+        self.assertEqual(rec.sent[-1][0], DM)
+        # DM inbound switches A's context back to DM
+        await b.handle_inbound(inbound("back in dm"))
+        await b.send_message("dm again", from_session="ses_aaaaaaaaaaaa1")
+        self.assertEqual(rec.sent[-1][0], DM)
+        self.assertEqual(b.status_dict()["chat_context"]["ses_aaaaaaaaaaaa1"]["target"], "dm")
+
+    async def test_auto_target_context_expires(self):
+        rec = Recorder()
+        b = srv.Broker(make_cfg(), rec, FakeDeliverer(ok=True))
+        b.attach_session("ses_aaaaaaaaaaaa1")
+        await b.handle_inbound(inbound("group ping", chat_id=GROUP, chat_type="supergroup"))
+        chat_id, kind, _ts = b.chat_context["ses_aaaaaaaaaaaa1"]
+        b.chat_context["ses_aaaaaaaaaaaa1"] = (
+            chat_id, kind, time.time() - srv.CHAT_CONTEXT_TTL_SEC - 1)
+        await b.send_message("expired context", from_session="ses_aaaaaaaaaaaa1")
+        self.assertEqual(rec.sent[-1][0], DM)
+
+    async def test_ask_auto_targets_origin_group(self):
+        rec = Recorder()
+        b = srv.Broker(make_cfg(), rec, FakeDeliverer(ok=True))
+        b.attach_session("ses_aaaaaaaaaaaa1")
+        await b.handle_inbound(inbound("group ping", chat_id=GROUP, chat_type="supergroup"))
+        task = asyncio.create_task(b.ask_user("group question?", from_session="ses_aaaaaaaaaaaa1"))
+        await asyncio.sleep(0.05)
+        self.assertEqual(rec.sent[-1][0], GROUP)
+        # a DM text does NOT answer the group question; a group reply does
+        await b.handle_inbound(inbound("wrong chat answer"))
+        self.assertFalse(task.done())
+        await b.handle_inbound(inbound("group answer", chat_id=GROUP, chat_type="supergroup"))
+        res = await asyncio.wait_for(task, 2)
+        self.assertEqual(res["answer"], "group answer")
+
+    async def test_typing_follows_chat_context(self):
+        typed = []
+
+        async def typing_sender(chat_id):
+            typed.append(chat_id)
+            return {}
+
+        fake = FakeDeliverer(ok=True, running={"ses_aaaaaaaaaaaa1"})
+        b = srv.Broker(make_cfg(), Recorder(), fake, typing_sender=typing_sender)
+        b.attach_session("ses_aaaaaaaaaaaa1")
+        await b.handle_inbound(inbound("group ping", chat_id=GROUP, chat_type="supergroup"))
+        self.assertTrue(await b._typing_tick())
+        self.assertEqual(typed, [GROUP])
+
+    async def test_wait_for_message_timeout_and_arrival(self):
+        b = srv.Broker(make_cfg(), Recorder())
+        self.assertIsNone(await b.wait_for_message(timeout_sec=0.15))
+        task = asyncio.create_task(b.wait_for_message(timeout_sec=2))
+        await asyncio.sleep(0.05)
+        await b.handle_inbound(inbound("later"))
+        msg = await task
+        self.assertEqual(msg["text"], "later")
+
+    async def test_status_command_replies_not_queued(self):
+        rec = Recorder()
+        b = srv.Broker(make_cfg(), rec)
+        tag = await b.handle_inbound(inbound("/status"))
+        self.assertEqual(tag, "status-replied")
+        self.assertEqual(b.drain_inbox(), [])
+        self.assertIn("no pending question", rec.sent[-1][1])
+
+
+class TestPinAndLock(unittest.TestCase):
+    def test_session_pin(self):
+        pin = srv.SessionPin(True)
+        self.assertTrue(pin.check("ses_a"))
+        self.assertTrue(pin.check("ses_a"))
+        self.assertTrue(pin.check(None))  # no-session calls pass
+        self.assertFalse(pin.check("ses_b"))
+        self.assertTrue(srv.SessionPin(False).check("ses_b"))
+
+    def test_singleton_lock_blocks_second(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "lock"
+            first = srv.SingletonLock(path)
+            first.acquire()
+            try:
+                second = srv.SingletonLock(path)
+                with self.assertRaises(SystemExit):
+                    second.acquire()
+            finally:
+                first.release()
+
+
+class FakeDeliverer:
+    def __init__(self, ok=True, api_sessions=None, running=None, bg_ok=True):
+        self.ok = ok  # bool, or list of bools consumed in order
+        self.calls = []
+        self.bg_calls = []
+        self.bg_ok = bg_ok
+        self.api_sessions = api_sessions or []
+        self.running = running or set()
+
+    async def __call__(self, session_id, msg):
+        self.calls.append((session_id, msg))
+        if isinstance(self.ok, list):
+            return self.ok.pop(0) if self.ok else True
+        return self.ok
+
+    async def background(self, session_id):
+        self.bg_calls.append(session_id)
+        return self.bg_ok
+
+    async def list_sessions(self):
+        return self.api_sessions
+
+    async def active_sessions(self):
+        return set(self.running)
+
+
+class TestSessionDelivery(unittest.IsolatedAsyncioTestCase):
+    async def test_no_typing_without_input_even_if_running(self):
+        typed = []
+
+        async def typing_sender(chat_id):
+            typed.append(chat_id)
+            return {}
+
+        fake = FakeDeliverer(ok=True, running={"ses_aaaaaaaaaaaa1"})
+        b = srv.Broker(make_cfg(), Recorder(), fake, typing_sender=typing_sender)
+        b.attach_session("ses_aaaaaaaaaaaa1")
+        # session merely running (proactive work) must NOT show typing
+        self.assertFalse(await b._typing_tick())
+        self.assertEqual(typed, [])
+
+    async def test_typing_after_input_until_outbound_answer(self):
+        typed = []
+
+        async def typing_sender(chat_id):
+            typed.append(chat_id)
+            return {}
+
+        fake = FakeDeliverer(ok=True, running={"ses_aaaaaaaaaaaa1"})
+        rec = Recorder()
+        b = srv.Broker(make_cfg(), rec, fake, typing_sender=typing_sender)
+        b.attach_session("ses_aaaaaaaaaaaa1")
+        await b.handle_inbound(inbound("a question"))
+        self.assertIn(DM, b._typing_active)
+        self.assertTrue(await b._typing_tick())
+        self.assertEqual(typed, [DM])
+        # agent answers in that chat -> typing window ends
+        await b.send_message("the answer", from_session="ses_aaaaaaaaaaaa1")
+        self.assertNotIn(DM, b._typing_active)
+        self.assertFalse(await b._typing_tick())
+        self.assertEqual(typed, [DM])
+
+    async def test_typing_stops_when_session_goes_idle(self):
+        typed = []
+
+        async def typing_sender(chat_id):
+            typed.append(chat_id)
+            return {}
+
+        fake = FakeDeliverer(ok=True, running={"ses_aaaaaaaaaaaa1"})
+        b = srv.Broker(make_cfg(), Recorder(), fake, typing_sender=typing_sender)
+        b.attach_session("ses_aaaaaaaaaaaa1")
+        await b.handle_inbound(inbound("hello"))
+        self.assertTrue(await b._typing_tick())
+        fake.running.clear()  # turn finished (answered in-session)
+        self.assertFalse(await b._typing_tick())
+        self.assertEqual(b._typing_active, {})
+
+    async def test_typing_after_pending_answer_input(self):
+        typed = []
+
+        async def typing_sender(chat_id):
+            typed.append(chat_id)
+            return {}
+
+        fake = FakeDeliverer(ok=True, running={"ses_aaaaaaaaaaaa1"})
+        b = srv.Broker(make_cfg(), Recorder(), fake, typing_sender=typing_sender)
+        b.attach_session("ses_aaaaaaaaaaaa1")
+        task = asyncio.create_task(b.ask_user("q?", from_session="ses_aaaaaaaaaaaa1"))
+        await asyncio.sleep(0.05)
+        self.assertFalse(await b._typing_tick())  # no input yet; agent waits on user
+        await b.handle_inbound(inbound("answer"))
+        await asyncio.wait_for(task, 2)
+        self.assertTrue(await b._typing_tick())  # input landed -> typing until next outbound to DM
+        self.assertEqual(typed, [DM])
+
+    async def test_typing_disabled_config(self):
+        typed = []
+
+        async def typing_sender(chat_id):
+            typed.append(chat_id)
+            return {}
+
+        fake = FakeDeliverer(ok=True, running={"ses_aaaaaaaaaaaa1"})
+        b = srv.Broker(make_cfg(typing_enabled=False), Recorder(), fake,
+                       typing_sender=typing_sender)
+        b.attach_session("ses_aaaaaaaaaaaa1")
+        await b.handle_inbound(inbound("hello"))
+        self.assertFalse(await b._typing_tick())
+        self.assertEqual(typed, [])
+
+    async def test_background_on_failed_delivery_then_retry_succeeds(self):
+        fake = FakeDeliverer(ok=[False, True])
+        b = srv.Broker(make_cfg(), Recorder(), fake)
+        b.attach_session("ses_busyjob12345")
+        tag = await b.handle_inbound(inbound("interrupt please"))
+        self.assertEqual(tag, "delivered-to-session")
+        self.assertEqual(fake.bg_calls, ["ses_busyjob12345"])
+        self.assertEqual(len(fake.calls), 2)
+        self.assertTrue(fake.calls[0][1].background_requested)
+
+    async def test_background_first_when_session_running_even_if_deliver_ok(self):
+        # steer admission can succeed while a foreground job still blocks
+        # the step; backgrounding must happen first regardless
+        fake = FakeDeliverer(ok=True, running={"ses_busyjob12345"})
+        b = srv.Broker(make_cfg(), Recorder(), fake)
+        b.attach_session("ses_busyjob12345")
+        tag = await b.handle_inbound(inbound("question during job"))
+        self.assertEqual(tag, "delivered-to-session")
+        self.assertEqual(fake.bg_calls, ["ses_busyjob12345"])
+        self.assertEqual(len(fake.calls), 1)
+
+    async def test_background_only_once_per_message(self):
+        fake = FakeDeliverer(ok=[False, False, True])
+        b = srv.Broker(make_cfg(), Recorder(), fake)
+        b.attach_session("ses_busyjob12345")
+        tag = await b.handle_inbound(inbound("first attempt fails twice"))
+        self.assertEqual(tag, "queued")
+        self.assertEqual(len(fake.bg_calls), 1)
+        delivered = await b._retry_deliveries()
+        self.assertEqual(delivered, 1)
+        self.assertEqual(len(fake.bg_calls), 1)  # retry must not background again
+        self.assertEqual(b.drain_inbox(), [])
+
+    async def test_background_suppressed_while_ask_pending(self):
+        fake = FakeDeliverer(ok=[False, True], running={"ses_aaaaaaaaaaaa1"})
+        b = srv.Broker(make_cfg(), Recorder(), fake)
+        b.attach_session("ses_aaaaaaaaaaaa1")
+        task = asyncio.create_task(b.ask_user("pending q?", from_session="ses_aaaaaaaaaaaa1"))
+        await asyncio.sleep(0.05)
+        # group ping falls through to delivery while the DM ask is pending;
+        # first delivery attempt fails, but backgrounding must be suppressed
+        tag = await b.handle_inbound(
+            inbound("group ping during ask", chat_id=GROUP, chat_type="supergroup"))
+        self.assertEqual(tag, "queued")
+        self.assertEqual(fake.bg_calls, [])
+        self.assertEqual(len(fake.calls), 1)
+        await b.handle_inbound(inbound("answer to pending"))
+        await asyncio.wait_for(task, 2)
+        # after pending resolves, retry delivers; session no longer busy
+        # in this fake, so still no backgrounding needed/allowed to fire
+        fake.running.clear()
+        self.assertEqual(await b._retry_deliveries(), 1)
+        self.assertEqual(fake.bg_calls, [])
+
+    async def test_background_disabled_config(self):
+        fake = FakeDeliverer(ok=False)
+        b = srv.Broker(make_cfg(background_on_message=False), Recorder(), fake)
+        b.attach_session("ses_busyjob12345")
+        tag = await b.handle_inbound(inbound("no bg allowed"))
+        self.assertEqual(tag, "queued")
+        self.assertEqual(fake.bg_calls, [])
+
+    async def test_delivered_to_session_not_queued(self):
+        fake = FakeDeliverer(ok=True)
+        b = srv.Broker(make_cfg(), Recorder(), fake)
+        b.attach_session("ses_test123")
+        tag = await b.handle_inbound(inbound("hello agent"))
+        self.assertEqual(tag, "delivered-to-session")
+        self.assertEqual(b.drain_inbox(), [])
+        self.assertEqual(fake.calls[0][0], "ses_test123")
+        self.assertEqual(fake.calls[0][1].text, "hello agent")
+
+    async def test_delivery_failure_falls_back_to_inbox(self):
+        fake = FakeDeliverer(ok=False)
+        b = srv.Broker(make_cfg(), Recorder(), fake)
+        b.attach_session("ses_test123")
+        tag = await b.handle_inbound(inbound("fallback please"))
+        self.assertEqual(tag, "queued")
+        self.assertEqual([m["text"] for m in b.drain_inbox()], ["fallback please"])
+
+    async def test_no_session_attached_no_delivery_attempt(self):
+        fake = FakeDeliverer(ok=True)
+        b = srv.Broker(make_cfg(), Recorder(), fake)
+        tag = await b.handle_inbound(inbound("who are you talking to"))
+        self.assertEqual(tag, "queued")
+        self.assertEqual(fake.calls, [])
+
+    async def test_waiter_present_skips_delivery(self):
+        fake = FakeDeliverer(ok=True)
+        b = srv.Broker(make_cfg(), Recorder(), fake)
+        b.attach_session("ses_test123")
+        task = asyncio.create_task(b.wait_for_message(timeout_sec=2))
+        await asyncio.sleep(0.05)
+        await b.handle_inbound(inbound("for the waiter"))
+        self.assertEqual(fake.calls, [])
+        msg = await asyncio.wait_for(task, 2)
+        self.assertEqual(msg["text"], "for the waiter")
+
+    async def test_retry_delivers_after_attach(self):
+        fake = FakeDeliverer(ok=True)
+        b = srv.Broker(make_cfg(), Recorder(), fake)
+        tag = await b.handle_inbound(inbound("queued before session existed"))
+        self.assertEqual(tag, "queued")
+        self.assertEqual(len(b.undelivered), 1)
+        b.attach_session("ses_late")
+        await asyncio.sleep(0.1)  # attach schedules a retry task
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(b.drain_inbox(), [])
+        self.assertEqual(len(b.undelivered), 0)
+
+    async def test_retry_succeeds_after_initial_failure(self):
+        # immediate injection fails (session busy): with auto-background on,
+        # the bridge backgrounds the foreground tool and the in-call retry
+        # succeeds right away (no queueing needed)
+        fake = FakeDeliverer(ok=[False, True])
+        b = srv.Broker(make_cfg(), Recorder(), fake)
+        b.attach_session("ses_busy")
+        tag = await b.handle_inbound(inbound("while you were busy"))
+        self.assertEqual(tag, "delivered-to-session")
+        self.assertEqual(fake.bg_calls, ["ses_busy"])
+        self.assertEqual(b.drain_inbox(), [])
+        self.assertEqual(len(b.undelivered), 0)
+
+    async def test_last_attached_is_default_delivery_target(self):
+        fake = FakeDeliverer(ok=True)
+        b = srv.Broker(make_cfg(), Recorder(), fake)
+        b.attach_session("ses_aaaaaaaaaaaa1")
+        b.attach_session("ses_bbbbbbbbbbbb2")
+        await b.handle_inbound(inbound("who gets this"))
+        self.assertEqual(fake.calls[0][0], "ses_bbbbbbbbbbbb2")
+
+    async def test_sessions_command_sends_widget(self):
+        api = [{"session_id": "ses_talos00000001", "title": "Talos armv8 port", "state": "running"}]
+        fake = FakeDeliverer(ok=True, api_sessions=api)
+        rec = Recorder()
+        b = srv.Broker(make_cfg(), rec, fake)
+        b.attach_session("ses_local0000001")
+        tag = await b.handle_inbound(inbound("/sessions"))
+        self.assertEqual(tag, "sessions-sent")
+        chat_id, text, markup = rec.sent[-1]
+        self.assertEqual(chat_id, DM)
+        self.assertIn("ses_talos00000001", text)
+        self.assertIn("Talos armv8 port", text)
+        datas = [btn["callback_data"] for row in markup["inline_keyboard"] for btn in row]
+        self.assertIn("session:ses_talos00000001", datas)
+        self.assertIn("session:ses_local0000001", datas)
+        self.assertIn("session-clear", datas)
+        self.assertIn("sessions-refresh", datas)
+
+    async def test_sessions_in_group_redirects_widget_to_dm(self):
+        api = [{"session_id": "ses_talos00000001", "title": "Talos armv8 port", "state": "running"}]
+        fake = FakeDeliverer(ok=True, api_sessions=api)
+        rec = Recorder()
+        b = srv.Broker(make_cfg(), rec, fake)
+        b.attach_session("ses_local0000001")
+        # (update_to_inbound strips the @mention before handle_inbound)
+        tag = await b.handle_inbound(inbound(
+            "/sessions", chat_id=GROUP, chat_type="supergroup"))
+        self.assertEqual(tag, "sessions-sent-to-dm")
+        by_chat = {c: (t, m) for c, t, m in rec.sent}
+        # widget (with session details) only in DM...
+        self.assertIn("ses_talos00000001", by_chat[DM][0])
+        self.assertIsNotNone(by_chat[DM][1])
+        # ...group gets only a generic note, no session ids/titles/buttons
+        self.assertNotIn("ses_talos00000001", by_chat[GROUP][0])
+        self.assertNotIn("Talos armv8 port", by_chat[GROUP][0])
+        self.assertIsNone(by_chat[GROUP][1])
+
+    async def test_group_outbound_prefix_hides_session_identity(self):
+        rec = Recorder()
+        b = srv.Broker(make_cfg(), rec, FakeDeliverer())
+        b._api_sessions = [{"session_id": "ses_aaaaaaaaaaaa1", "title": "Secret Title"}]
+        await b.send_message("hello group", target="group", from_session="ses_aaaaaaaaaaaa1")
+        sent_text = rec.sent[-1][1]
+        self.assertTrue(sent_text.startswith("<b>[OpenCode]</b>\n \nhello group"))
+        self.assertNotIn("Secret Title", sent_text)
+        self.assertNotIn("ses_aaaaaaaaaaaa1", sent_text)
+        # DM still shows the full session prefix (owner-only chat)
+        await b.send_message("hello dm", target="dm", from_session="ses_aaaaaaaaaaaa1")
+        self.assertIn("Secret Title", rec.sent[-1][1])
+
+    async def test_group_callback_redirected_no_pin_no_edit(self):
+        answers, edits = [], []
+
+        async def answer(cid, txt):
+            answers.append((cid, txt))
+
+        async def edit(chat_id, mid, text, markup):
+            edits.append((chat_id, mid))
+
+        b = srv.Broker(make_cfg(), Recorder(), FakeDeliverer(), answer, edit)
+        cb = srv.CallbackQuery(callback_id="cbg", user_id=USER, chat_id=GROUP,
+                               chat_type="supergroup", message_id=7,
+                               data="session:ses_aaaaaaaaaaaa1")
+        tag = await b.handle_callback(cb)
+        self.assertEqual(tag, "callback-group-redirected")
+        self.assertIsNone(b.pinned_delivery_id)
+        self.assertEqual(edits, [])
+        self.assertIn("private", answers[0][1])
+
+    async def test_callback_button_pins_delivery(self):
+        fake = FakeDeliverer(ok=True)
+        answers, edits = [], []
+
+        async def answer(cid, txt):
+            answers.append((cid, txt))
+
+        async def edit(chat_id, mid, text, markup):
+            edits.append((chat_id, mid, text, markup))
+
+        b = srv.Broker(make_cfg(), Recorder(), fake, answer, edit)
+        b.attach_session("ses_aaaaaaaaaaaa1")
+        b.attach_session("ses_bbbbbbbbbbbb2")
+        cb = srv.CallbackQuery(callback_id="cb1", user_id=USER, chat_id=DM,
+                               chat_type="private", message_id=99,
+                               data="session:ses_aaaaaaaaaaaa1")
+        tag = await b.handle_callback(cb)
+        self.assertEqual(tag, "callback-session-pinned")
+        self.assertEqual(b.pinned_delivery_id, "ses_aaaaaaaaaaaa1")
+        self.assertEqual(answers[0][0], "cb1")
+        self.assertIn("Pinned", answers[0][1])
+        self.assertEqual(edits[0][1], 99)
+        labels = [btn["text"] for row in edits[0][3]["inline_keyboard"] for btn in row]
+        self.assertTrue(any(l.startswith("✓") for l in labels))
+        b.attach_session("ses_bbbbbbbbbbbb2")  # later activity must not steal it
+        await b.handle_inbound(inbound("pinned delivery"))
+        self.assertEqual(fake.calls[-1][0], "ses_aaaaaaaaaaaa1")
+        self.assertEqual(b.status_dict()["delivery_target_session"], "ses_aaaaaaaaaaaa1")
+
+    async def test_callback_clear_restores_last_attached(self):
+        fake = FakeDeliverer(ok=True)
+        b = srv.Broker(make_cfg(), Recorder(), fake)
+        b.attach_session("ses_aaaaaaaaaaaa1")
+        b.attach_session("ses_bbbbbbbbbbbb2")
+        await b.handle_callback(srv.CallbackQuery(
+            callback_id="c1", user_id=USER, chat_id=DM, chat_type="private",
+            message_id=1, data="session:ses_aaaaaaaaaaaa1"))
+        tag = await b.handle_callback(srv.CallbackQuery(
+            callback_id="c2", user_id=USER, chat_id=DM, chat_type="private",
+            message_id=1, data="session-clear"))
+        self.assertEqual(tag, "callback-session-cleared")
+        self.assertIsNone(b.pinned_delivery_id)
+        await b.handle_inbound(inbound("after clear"))
+        self.assertEqual(fake.calls[-1][0], "ses_bbbbbbbbbbbb2")
+
+    async def test_list_and_target_are_plain_messages_now(self):
+        fake = FakeDeliverer(ok=True)
+        b = srv.Broker(make_cfg(), Recorder(), fake)
+        b.attach_session("ses_aaaaaaaaaaaa1")
+        for text in ("/list", "/target ses_aaaaaaaaaaaa1"):
+            tag = await b.handle_inbound(inbound(text))
+            self.assertEqual(tag, "delivered-to-session")
+            self.assertEqual(fake.calls[-1][1].text, text)
+        self.assertIsNone(b.pinned_delivery_id)
+
+    def test_parse_callback_query_filters(self):
+        cfg = make_cfg()
+
+        def upd(user_id=USER, chat_id=DM, chat_type="private", data="session:ses_x"):
+            return {"callback_query": {
+                "id": "cb9", "from": {"id": user_id}, "data": data,
+                "message": {"message_id": 5, "chat": {"id": chat_id, "type": chat_type}}}}
+
+        parsed = srv.parse_callback_query(upd(), cfg)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.data, "session:ses_x")
+        self.assertIsNone(srv.parse_callback_query(upd(user_id=999), cfg))
+        self.assertIsNone(srv.parse_callback_query(upd(chat_id=555), cfg))
+        self.assertIsNone(srv.parse_callback_query(
+            upd(chat_id=GROUP, chat_type="supergroup", ), make_cfg(allowed_chat_id=None)))
+        self.assertIsNotNone(srv.parse_callback_query(
+            upd(chat_id=GROUP, chat_type="supergroup"), cfg))
+
+    async def test_env_pin_delivers_without_attach(self):
+        fake = FakeDeliverer(ok=True)
+        b = srv.Broker(make_cfg(delivery_session_id="ses_envpinned12345"), Recorder(), fake)
+        tag = await b.handle_inbound(inbound("env pinned"))
+        self.assertEqual(tag, "delivered-to-session")
+        self.assertEqual(fake.calls[0][0], "ses_envpinned12345")
+
+    async def test_send_message_prefix_and_reply_record(self):
+        rec = Recorder()
+        b = srv.Broker(make_cfg(), rec, FakeDeliverer())
+        b._api_sessions = [{"session_id": "ses_aaaaaaaaaaaa1", "title": "Talos armv8 port"}]
+        res = await b.send_message("hello from A", from_session="ses_aaaaaaaaaaaa1")
+        self.assertTrue(rec.sent[0][1].startswith(
+            "<b>[OpenCode: Talos armv8 port]</b>\n \nhello from A"))
+        self.assertEqual(rec.parse_modes[0], "HTML")
+        self.assertEqual(res["from_session"], "ses_aaaaaaaaaaaa1")
+        self.assertEqual(b.sent_message_sessions[res["message_ids"][0]], "ses_aaaaaaaaaaaa1")
+
+    async def test_long_formatted_message_chunked_safely(self):
+        rec = Recorder()
+        b = srv.Broker(make_cfg(), rec, FakeDeliverer())
+        b._api_sessions = [{"session_id": "ses_aaaaaaaaaaaa1", "title": "Long A"}]
+        text = "**bold** " + ("word " * 1500)
+        res = await b.send_message(text, from_session="ses_aaaaaaaaaaaa1")
+        self.assertGreater(len(rec.sent), 1)
+        for _chat, chunk, _markup in rec.sent:
+            self.assertLessEqual(len(chunk), 4096)
+            self.assertEqual(chunk.count("<b>"), chunk.count("</b>"))
+        self.assertEqual(rec.parse_modes, ["HTML"] * len(rec.sent))
+        self.assertEqual(len(res["message_ids"]), len(rec.sent))
+
+    def test_inbound_preserves_forwarded_formatting(self):
+        upd = make_update("hi bold link")
+        upd["message"]["entities"] = [
+            {"type": "bold", "offset": 3, "length": 4},
+            {"type": "text_link", "offset": 8, "length": 4, "url": "https://d.co"},
+        ]
+        m = srv.update_to_inbound(upd, make_cfg(), BOT_ID, BOT_NAME)
+        self.assertEqual(m.text, "hi **bold** [link](https://d.co)")
+
+    async def test_reply_routes_to_origin_session_over_pin(self):
+        fake = FakeDeliverer(ok=True)
+        b = srv.Broker(make_cfg(), Recorder(), fake)
+        b.attach_session("ses_aaaaaaaaaaaa1")
+        b.attach_session("ses_bbbbbbbbbbbb2")
+        b.pinned_delivery_id = "ses_aaaaaaaaaaaa1"  # widget pin says A
+        res = await b.send_message("hi from B", from_session="ses_bbbbbbbbbbbb2")
+        mid = res["message_ids"][0]
+        tag = await b.handle_inbound(inbound("reply to B", reply_to_message_id=mid))
+        self.assertEqual(tag, "delivered-to-session")
+        self.assertEqual(fake.calls[-1][0], "ses_bbbbbbbbbbbb2")
+
+    async def test_reply_to_other_session_does_not_answer_pending(self):
+        fake = FakeDeliverer(ok=True)
+        b = srv.Broker(make_cfg(), Recorder(), fake)
+        task = asyncio.create_task(b.ask_user("question from A", from_session="ses_aaaaaaaaaaaa1"))
+        await asyncio.sleep(0.05)
+        res_b = await b.send_message("unrelated from B", from_session="ses_bbbbbbbbbbbb2")
+        tag = await b.handle_inbound(
+            inbound("for B, not A", reply_to_message_id=res_b["message_ids"][0]))
+        self.assertEqual(tag, "delivered-to-session")
+        self.assertEqual(fake.calls[-1][0], "ses_bbbbbbbbbbbb2")
+        self.assertFalse(task.done())
+        await b.handle_inbound(inbound("actual answer for A"))
+        res = await asyncio.wait_for(task, 2)
+        self.assertEqual(res["answer"], "actual answer for A")
+
+    async def test_ask_prefix_and_question_recorded_for_reply(self):
+        rec = Recorder()
+        b = srv.Broker(make_cfg(), rec, FakeDeliverer())
+        b._api_sessions = [{"session_id": "ses_aaaaaaaaaaaa1", "title": "Session A"}]
+        task = asyncio.create_task(b.ask_user("q?", from_session="ses_aaaaaaaaaaaa1"))
+        await asyncio.sleep(0.05)
+        self.assertTrue(rec.sent[0][1].startswith(
+            "<b>[OpenCode: Session A]</b>\n \nQuestion from the agent"))
+        self.assertEqual(b.sent_message_sessions[1], "ses_aaaaaaaaaaaa1")
+        await b.handle_inbound(inbound("ans", reply_to_message_id=1))
+        res = await asyncio.wait_for(task, 2)
+        self.assertEqual(res["answer"], "ans")
+
+    def test_update_to_inbound_extracts_reply_id(self):
+        upd = make_update("reply text", reply_bot=True)
+        upd["message"]["reply_to_message"]["message_id"] = 777
+        m = srv.update_to_inbound(upd, make_cfg(), BOT_ID, BOT_NAME)
+        self.assertEqual(m.reply_to_message_id, 777)
+
+    async def test_consumed_via_inbox_is_not_retried(self):
+        fake = FakeDeliverer(ok=True)
+        b = srv.Broker(make_cfg(), Recorder(), fake)
+        await b.handle_inbound(inbound("read via inbox instead"))
+        self.assertEqual([m["text"] for m in b.drain_inbox()], ["read via inbox instead"])
+        self.assertEqual(len(b.undelivered), 0)
+        b.attach_session("ses_late")
+        await asyncio.sleep(0.1)
+        self.assertEqual(fake.calls, [])
+
+    async def test_remove_from_inbox_preserves_others(self):
+        fake = FakeDeliverer(ok=False)
+        b = srv.Broker(make_cfg(), Recorder(), fake)
+        a = inbound("first")
+        c = inbound("second")
+        await b.handle_inbound(a)
+        await b.handle_inbound(c)
+        self.assertTrue(b._remove_from_inbox(a))
+        self.assertEqual([m["text"] for m in b.drain_inbox()], ["second"])
+
+    async def test_pending_answer_is_not_delivered(self):
+        fake = FakeDeliverer(ok=True)
+        b = srv.Broker(make_cfg(), Recorder(), fake)
+        b.attach_session("ses_test123")
+        task = asyncio.create_task(b.ask_user("q?"))
+        await asyncio.sleep(0.05)
+        tag = await b.handle_inbound(inbound("the answer"))
+        self.assertEqual(tag, "answered-pending")
+        self.assertEqual(fake.calls, [])
+        await asyncio.wait_for(task, 2)
+
+
+class TestSessionDelivererCLI(unittest.IsolatedAsyncioTestCase):
+    def _fake_cli(self, td):
+        record = Path(td) / "argv.json"
+        script = Path(td) / "fake-opencode"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys\n"
+            "pathlib.Path(os.environ['FAKE_RECORD']).write_text(json.dumps(sys.argv[1:]))\n"
+            "print(json.dumps({'data': {'id': 'msg_x'}}))\n"
+            "sys.exit(int(os.environ.get('FAKE_RC', '0')))\n"
+        )
+        script.chmod(0o755)
+        return script, record
+
+    async def test_cli_invocation_shape(self):
+        with tempfile.TemporaryDirectory() as td:
+            script, record = self._fake_cli(td)
+            os.environ["FAKE_RECORD"] = str(record)
+            os.environ.pop("FAKE_RC", None)
+            try:
+                # explicit missing service file -> HTTP unavailable -> CLI path
+                d = srv.SessionDeliverer(str(script), service_file=Path(td) / "missing-service.json")
+                ok = await d.deliver("ses_abc", srv.Inbound(
+                    text="hi there", chat_id=DM, chat_type="private", user_id=USER,
+                    message_id=7, at=time.time(), is_ping=True))
+                self.assertTrue(ok)
+                argv = json.loads(record.read_text())
+                self.assertEqual(argv[0], "api")
+                self.assertEqual(argv[1], "post")
+                self.assertEqual(argv[2], "/api/session/ses_abc/prompt")
+                payload = json.loads(argv[argv.index("--data") + 1])
+                self.assertTrue(payload["text"].startswith("[Telegram DM] from user: hi there"))
+                self.assertEqual(payload["delivery"], "steer")
+                self.assertEqual(payload["metadata"]["message_id"], 7)
+            finally:
+                os.environ.pop("FAKE_RECORD", None)
+
+    async def test_cli_failure_returns_false(self):
+        with tempfile.TemporaryDirectory() as td:
+            script, record = self._fake_cli(td)
+            os.environ["FAKE_RECORD"] = str(record)
+            os.environ["FAKE_RC"] = "1"
+            try:
+                d = srv.SessionDeliverer(str(script), service_file=Path(td) / "missing-service.json")
+                ok = await d.deliver("ses_abc", inbound("hi"))
+                self.assertFalse(ok)
+            finally:
+                os.environ.pop("FAKE_RECORD", None)
+                os.environ.pop("FAKE_RC", None)
+
+
+class TestSessionDelivererHTTP(unittest.IsolatedAsyncioTestCase):
+    def _stub_service(self, status_holder):
+        records = []
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length)
+                records.append({
+                    "path": self.path,
+                    "authorization": self.headers.get("Authorization"),
+                    "body": json.loads(body or b"{}"),
+                })
+                code = status_holder["code"]
+                payload = b'{"data":{}}' if code == 200 else b'{"error":"conflict"}'
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                records.append({"method": "GET", "path": self.path,
+                                "authorization": self.headers.get("Authorization"), "body": {}})
+                if self.path == "/api/session/active":
+                    payload = b'{"data":{"ses_a":{"type":"running"}}}'
+                elif self.path == "/api/session/ses_a":
+                    payload = b'{"data":{"id":"ses_a","title":"My Title"}}'
+                else:
+                    payload = b'{"data":{}}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return httpd, records
+
+    def _service_file(self, td, port):
+        p = Path(td) / "service.json"
+        p.write_text(json.dumps({"url": f"http://127.0.0.1:{port}", "password": "secretpw"}))
+        return p
+
+    async def test_http_delivery_shape_and_auth(self):
+        import base64
+        holder = {"code": 200}
+        httpd, records = self._stub_service(holder)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                svc = self._service_file(td, httpd.server_address[1])
+                d = srv.SessionDeliverer(cli="/nonexistent-opencode-cli", service_file=svc)
+                ok = await d.deliver("ses_xyz", inbound("via http"))
+                self.assertTrue(ok)
+                self.assertEqual(len(records), 1)
+                self.assertEqual(records[0]["path"], "/api/session/ses_xyz/prompt")
+                expected = "Basic " + base64.b64encode(b"opencode:secretpw").decode()
+                self.assertEqual(records[0]["authorization"], expected)
+                self.assertEqual(records[0]["body"]["delivery"], "steer")
+                self.assertTrue(records[0]["body"]["text"].startswith("[Telegram DM] from user: via http"))
+                self.assertEqual(records[0]["body"]["metadata"]["source"], "telegram-mcp")
+        finally:
+            httpd.shutdown()
+
+    async def test_broker_with_real_deliverer_delivers(self):
+        # Regression: Broker calls deliverer(session, msg); a real
+        # SessionDeliverer must be callable (test doubles masked this).
+        holder = {"code": 200}
+        httpd, records = self._stub_service(holder)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                svc = self._service_file(td, httpd.server_address[1])
+                real = srv.SessionDeliverer(cli="/nonexistent-opencode-cli", service_file=svc)
+                b = srv.Broker(make_cfg(), Recorder(), real)
+                b.attach_session("ses_real")
+                tag = await b.handle_inbound(inbound("via real deliverer"))
+                self.assertEqual(tag, "delivered-to-session")
+                prompts = [r for r in records if r["path"].endswith("/prompt")]
+                self.assertEqual(len(prompts), 1)
+                self.assertEqual(prompts[0]["path"], "/api/session/ses_real/prompt")
+                self.assertEqual(b.drain_inbox(), [])
+        finally:
+            httpd.shutdown()
+
+    async def test_list_sessions_http(self):
+        holder = {"code": 200}
+        httpd, records = self._stub_service(holder)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                svc = self._service_file(td, httpd.server_address[1])
+                d = srv.SessionDeliverer(cli="/nonexistent-opencode-cli", service_file=svc)
+                sessions = await d.list_sessions()
+                self.assertEqual(sessions, [{"session_id": "ses_a", "title": "My Title", "state": "running"}])
+                gets = [r["path"] for r in records if r.get("method") == "GET"]
+                self.assertEqual(gets, ["/api/session/active", "/api/session/ses_a"])
+        finally:
+            httpd.shutdown()
+
+    async def test_active_sessions_http(self):
+        holder = {"code": 200}
+        httpd, records = self._stub_service(holder)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                svc = self._service_file(td, httpd.server_address[1])
+                d = srv.SessionDeliverer(cli="/nonexistent-opencode-cli", service_file=svc)
+                self.assertEqual(await d.active_sessions(), {"ses_a"})
+        finally:
+            httpd.shutdown()
+
+    async def test_background_http_endpoint(self):
+        holder = {"code": 204}
+        httpd, records = self._stub_service(holder)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                svc = self._service_file(td, httpd.server_address[1])
+                d = srv.SessionDeliverer(cli="/nonexistent-opencode-cli", service_file=svc)
+                self.assertTrue(await d.background("ses_xyz"))
+                paths = [r["path"] for r in records if r.get("method") != "GET"]
+                self.assertIn("/api/session/ses_xyz/background", paths)
+        finally:
+            httpd.shutdown()
+
+    async def test_http_409_rejected_no_cli_fallback(self):
+        holder = {"code": 409}
+        httpd, records = self._stub_service(holder)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                svc = self._service_file(td, httpd.server_address[1])
+                d = srv.SessionDeliverer(cli="/nonexistent-opencode-cli", service_file=svc)
+                ok = await d.deliver("ses_xyz", inbound("busy session"))
+                self.assertFalse(ok)
+                self.assertEqual(len(records), 1)
+        finally:
+            httpd.shutdown()
+
+
+class TestBotCommandsRegistration(unittest.TestCase):
+    def test_set_my_commands_payload(self):
+        stub = StubTelegram()
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), stub.handler())
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            api = srv.TelegramAPI("tok", f"http://127.0.0.1:{httpd.server_address[1]}")
+            api.set_my_commands(srv.BOT_COMMANDS)
+            calls = [(m, p) for m, p in stub.payloads if m == "setMyCommands"]
+            self.assertEqual(len(calls), 1)
+            names = [c["command"] for c in calls[0][1]["commands"]]
+            self.assertEqual(names, ["sessions", "status", "cancel", "ping", "help"])
+        finally:
+            httpd.shutdown()
+
+
+# --------------------------------------------------------------------------
+# End-to-end: real MCP subprocess <-> stub Telegram HTTP server
+# --------------------------------------------------------------------------
+
+class StubTelegram:
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.updates = []
+        self.sent = []
+        self.payloads = []  # (method, payload) for every API call
+        self._next_uid = 100
+        self._next_mid = 500
+
+    def push(self, update):
+        with self.cond:
+            self.updates.append(update)
+            self.cond.notify_all()
+
+    def handler(self):
+        stub = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _json(self, obj):
+                body = json.dumps(obj).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length) or b"{}")
+                method = self.path.rsplit("/", 1)[-1]
+                with stub.cond:
+                    stub.payloads.append((method, payload))
+                if method == "getMe":
+                    self._json({"ok": True, "result": {"id": BOT_ID, "username": BOT_NAME, "is_bot": True}})
+                elif method == "sendMessage":
+                    with stub.cond:
+                        stub._next_mid += 1
+                        stub.sent.append({"chat_id": payload.get("chat_id"), "text": payload.get("text")})
+                        mid = stub._next_mid
+                        stub.cond.notify_all()
+                    self._json({"ok": True, "result": {"message_id": mid, "chat": {"id": payload.get("chat_id")}}})
+                elif method == "getUpdates":
+                    offset = payload.get("offset")
+                    timeout = min(float(payload.get("timeout") or 0), 1.0)
+                    deadline = time.time() + timeout
+                    with stub.cond:
+                        while time.time() < deadline:
+                            ready = [u for u in stub.updates if offset is None or u["update_id"] >= offset]
+                            if ready:
+                                break
+                            stub.cond.wait(timeout=max(0.0, deadline - time.time()))
+                        ready = [u for u in stub.updates if offset is None or u["update_id"] >= offset]
+                    self._json({"ok": True, "result": ready[:100]})
+                else:
+                    self._json({"ok": True, "result": {}})
+
+        return H
+
+    def wait_sent(self, pred, timeout=8):
+        deadline = time.time() + timeout
+        with self.cond:
+            while time.time() < deadline:
+                hit = [s for s in self.sent if pred(s)]
+                if hit:
+                    return hit[0]
+                self.cond.wait(timeout=max(0.0, deadline - time.time()))
+        raise AssertionError(f"timed out waiting for sent message; sent={self.sent}")
+
+
+class StdioClient:
+    def __init__(self, proc):
+        self.proc = proc
+        self.lines = []
+        self.cond = threading.Condition()
+        self.thread = threading.Thread(target=self._read, daemon=True)
+        self.thread.start()
+
+    def _read(self):
+        for line in self.proc.stdout:
+            with self.cond:
+                self.lines.append(line.decode("utf-8", "replace").strip())
+                self.cond.notify_all()
+
+    def send(self, obj):
+        self.proc.stdin.write((json.dumps(obj) + "\n").encode())
+        self.proc.stdin.flush()
+
+    def wait_for_id(self, req_id, timeout=10):
+        deadline = time.time() + timeout
+        with self.cond:
+            while time.time() < deadline:
+                for line in self.lines:
+                    try:
+                        msg = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if msg.get("id") == req_id:
+                        return msg
+                self.cond.wait(timeout=max(0.0, deadline - time.time()))
+        raise AssertionError(f"no response id={req_id}; got {self.lines!r}")
+
+
+class TestEndToEnd(unittest.TestCase):
+    def test_stdio_two_way_flow_and_singleton(self):
+        stub = StubTelegram()
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), stub.handler())
+        port = httpd.server_address[1]
+        server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        server_thread.start()
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as td:
+            env = dict(os.environ)
+            env.update({
+                "TELEGRAM_BOT_TOKEN": "test-token",
+                "TELEGRAM_ALLOWED_USER_ID": str(USER),
+                # explicit: a developer's real .env next to server.py would
+                # otherwise fill this gap via dotenv setdefault semantics
+                "TELEGRAM_DM_CHAT_ID": str(DM),
+                "TELEGRAM_ALLOWED_CHAT_ID": str(GROUP),
+                "TELEGRAM_API_BASE": f"http://127.0.0.1:{port}",
+                "TELEGRAM_STATE_FILE": str(Path(td) / "state.json"),
+                "TELEGRAM_LOCK_FILE": str(Path(td) / "lock"),
+                "TELEGRAM_DAEMON_SOCKET": str(Path(td) / "daemon.sock"),
+                "TELEGRAM_POLL_TIMEOUT_SEC": "2",
+                # E2E drives the inbox/waiter paths; session injection is
+                # covered by unit tests with a fake deliverer/CLI.
+                "TELEGRAM_DELIVER_TO_SESSION": "0",
+            })
+            proc = subprocess.Popen(
+                [sys.executable, str(root / "server.py")],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd=td, env=env)
+            try:
+                client = StdioClient(proc)
+                client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})
+                init = client.wait_for_id(1)
+                self.assertEqual(init["result"]["serverInfo"]["name"], "telegram")
+                self.assertIn("inbox", init["result"]["instructions"])
+                client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+                client.send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+                tools = client.wait_for_id(2)["result"]["tools"]
+                self.assertEqual({t["name"] for t in tools},
+                                 {"ask_user", "send_message", "check_inbox", "wait_for_message", "status"})
+
+                # blocking ask -> DM by default -> user replies -> answer returns
+                client.send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                             "params": {"name": "ask_user", "arguments": {"question": "Ship it?"}}})
+                sent = stub.wait_sent(lambda s: s["chat_id"] == DM and "Ship it?" in s["text"])
+                self.assertIn("Ship it?", sent["text"])
+                stub.push(make_update("yes, ship it", uid=1))
+                resp = client.wait_for_id(3)
+                payload = json.loads(resp["result"]["content"][0]["text"])
+                self.assertEqual(payload["answer"], "yes, ship it")
+                self.assertFalse(resp["result"]["isError"])
+
+                # wrong user DM must be ignored; group ping queued; bare group text ignored
+                stub.push(make_update("impostor", user_id=222, chat_id=222, uid=2))
+                stub.push(make_update("random group chatter", chat_id=GROUP, chat_type="supergroup", uid=3))
+                stub.push(make_update(f"@{BOT_NAME} agent, status when free?", chat_id=GROUP, chat_type="supergroup", uid=4))
+                stub.push(make_update("real dm", uid=5))
+
+                client.send({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                             "params": {"name": "wait_for_message", "arguments": {"timeout_sec": 8}}})
+                resp = client.wait_for_id(4)
+                payload = json.loads(resp["result"]["content"][0]["text"])
+                # FIFO queue: group ping was queued before the DM
+                self.assertEqual(payload["message"]["text"], "agent, status when free?")
+                self.assertEqual(payload["message"]["chat_id"], GROUP)
+
+                # poll like a real agent would: the poller queues uid=5 a
+                # moment after uid=4 (ack send is awaited in between)
+                texts = []
+                for attempt in range(20):
+                    rid = 100 + attempt
+                    client.send({"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+                                 "params": {"name": "check_inbox", "arguments": {}}})
+                    resp = client.wait_for_id(rid)
+                    payload = json.loads(resp["result"]["content"][0]["text"])
+                    texts = [m["text"] for m in payload["messages"]]
+                    if texts:
+                        break
+                    time.sleep(0.1)
+                self.assertEqual(texts, ["real dm"])  # impostor + non-ping chatter absent
+
+                client.send({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                             "params": {"name": "send_message", "arguments": {"text": "done, see inbox"}}})
+                resp = client.wait_for_id(6)
+                self.assertFalse(resp["result"]["isError"])
+                stub.wait_sent(lambda s: s["chat_id"] == DM and "done, see inbox" in s["text"])
+
+                # second session: must connect as a proxy to the owner
+                # daemon (not die on the singleton lock) and its tool
+                # calls must execute against the owner's broker.
+                dup = subprocess.Popen(
+                    [sys.executable, str(root / "server.py")],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    cwd=td, env=env)
+                try:
+                    dclient = StdioClient(dup)
+                    dclient.send({"jsonrpc": "2.0", "id": 91, "method": "initialize",
+                                  "params": {"protocolVersion": "2025-11-25"}})
+                    dinit = dclient.wait_for_id(91)
+                    self.assertEqual(dinit["result"]["serverInfo"]["name"], "telegram")
+                    dclient.send({"jsonrpc": "2.0", "id": 92, "method": "tools/call",
+                                  "params": {"name": "status", "arguments": {},
+                                             "_meta": {"ai.opencode/sessionID": "ses_proxy"}}})
+                    dresp = dclient.wait_for_id(92)
+                    dpayload = json.loads(dresp["result"]["content"][0]["text"])
+                    self.assertEqual(dpayload["allowed_user_id"], USER)  # owner's config
+                    self.assertEqual(dpayload["session_attached"], "ses_proxy")
+                    # blocking ask through the proxy resolves via Telegram reply
+                    dclient.send({"jsonrpc": "2.0", "id": 93, "method": "tools/call",
+                                  "params": {"name": "ask_user",
+                                             "arguments": {"question": "via proxy?"}}})
+                    stub.wait_sent(lambda s: s["chat_id"] == DM and "via proxy?" in s["text"])
+                    stub.push(make_update("proxy answer", uid=10))
+                    dresp = dclient.wait_for_id(93)
+                    dpayload = json.loads(dresp["result"]["content"][0]["text"])
+                    self.assertEqual(dpayload["answer"], "proxy answer")
+                finally:
+                    try:
+                        dup.stdin.close()
+                    except Exception:
+                        pass
+                    try:
+                        dup.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        dup.kill()
+                        dup.wait(timeout=5)
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                httpd.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main()

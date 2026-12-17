@@ -1,0 +1,35 @@
+{
+  // Copy the "telegram" entry into your global ~/.config/opencode/opencode.jsonc
+  // (for every project) or a project's opencode.jsonc (just that project).
+  // Absolute path to server.py — do not use a relative path unless "cwd" fits.
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "telegram": {
+        "type": "local",
+        "command": ["python3", "/ABS/PATH/OpencodeTGbotMCP/server.py"],
+        // legacy: skip OpenCode's 2026-07-28 probe process, which would
+        // collide with the singleton lock (this bridge is 1 process/session).
+        "protocol": "legacy",
+        // local servers run per-directory by default; keep them unshared so
+        // a second OpenCode directory cannot silently spawn a second poller.
+        "pool": false,
+        // expose telegram_ask_user etc. as native tools instead of Code Mode
+        "codemode": false,
+        "timeout": {
+          // ask_user may wait forever for your Telegram reply; allow a day
+          // (ms). OpenCode's default execution timeout is 12h.
+          "execution": 86400000
+        },
+        "environment": {
+          // Option A (recommended): leave config clean, put secrets in the
+          // .env next to server.py. Option B: uncomment and export these in
+          // your shell / OpenCode service env instead of using .env.
+          // "TELEGRAM_BOT_TOKEN": "{env:TELEGRAM_BOT_TOKEN}",
+          // "TELEGRAM_ALLOWED_USER_ID": "{env:TELEGRAM_ALLOWED_USER_ID}",
+          // "TELEGRAM_ALLOWED_CHAT_ID": "{env:TELEGRAM_ALLOWED_CHAT_ID}"
+        }
+      }
+    }
+  }
+}

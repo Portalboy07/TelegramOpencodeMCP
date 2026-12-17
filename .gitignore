@@ -1,0 +1,6 @@
+.env
+__pycache__/
+.telegram-mcp-state.json
+*.lock
+state.json
+lock
