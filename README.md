@@ -176,9 +176,13 @@ and no OpenCode polling at all.
 
 **Reply routing:** if you *reply* to a specific session's Telegram message,
 your reply is delivered to that session — overriding the pinned/last-used
-target — and does not answer another session's pending question. Plain
-(no-reply) messages go to the pinned session (see `/sessions` below), else
-the last session that called a telegram tool.
+target — and does not answer another session's pending question. A reply
+overrides delivery for that one message only; it never changes the global
+target. The global target changes only via the `/sessions` callback
+pin/unpin (or env pin) — tool activity from other sessions does not steal
+it once pinned. Plain (no-reply) messages go to the pinned session (see
+`/sessions` below), else the last session that called a telegram tool
+(fallback only, before any pin).
 
 Telegram-side commands (only from the allowed user; registered with
 Telegram via `setMyCommands` at owner startup): `/sessions` (inline-button

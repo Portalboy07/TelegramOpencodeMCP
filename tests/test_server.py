@@ -941,6 +941,26 @@ class TestSessionDelivery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tag, "delivered-to-session")
         self.assertEqual(fake.calls[-1][0], "ses_bbbbbbbbbbbb2")
 
+    async def test_reply_routes_per_message_without_changing_global_pin(self):
+        # Global target changes ONLY via /sessions callback pin/unpin (or env
+        # pin). A direct reply overrides delivery for that one message; the
+        # pinned global target must be untouched afterwards.
+        fake = FakeDeliverer(ok=True)
+        b = srv.Broker(make_cfg(), Recorder(), fake)
+        b.attach_session("ses_aaaaaaaaaaaa1")
+        b.attach_session("ses_bbbbbbbbbbbb2")
+        b.pinned_delivery_id = "ses_aaaaaaaaaaaa1"  # as set by widget callback
+        res_b = await b.send_message("from B", from_session="ses_bbbbbbbbbbbb2")
+        tag = await b.handle_inbound(
+            inbound("reply to B", reply_to_message_id=res_b["message_ids"][0]))
+        self.assertEqual(tag, "delivered-to-session")
+        self.assertEqual(fake.calls[-1][0], "ses_bbbbbbbbbbbb2")  # this message only
+        self.assertEqual(b.pinned_delivery_id, "ses_aaaaaaaaaaaa1")  # global unchanged
+        self.assertEqual(b._delivery_target(), "ses_aaaaaaaaaaaa1")
+        # next plain (non-reply) message still goes to the pinned global target
+        await b.handle_inbound(inbound("plain again"))
+        self.assertEqual(fake.calls[-1][0], "ses_aaaaaaaaaaaa1")
+
     async def test_reply_to_other_session_does_not_answer_pending(self):
         fake = FakeDeliverer(ok=True)
         b = srv.Broker(make_cfg(), Recorder(), fake)
