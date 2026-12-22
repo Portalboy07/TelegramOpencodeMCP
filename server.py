@@ -530,7 +530,7 @@ class TelegramAPI:
 
     def get_updates(self, offset: int | None, timeout_sec: int, limit: int = 100) -> list[dict]:
         payload: dict = {"timeout": timeout_sec, "limit": limit,
-                         "allowed_updates": ["message", "callback_query"]}
+                         "allowed_updates": ["message", "callback_query", "message_reaction"]}
         if offset is not None:
             payload["offset"] = offset
         result = self.call("getUpdates", payload, timeout=timeout_sec + 15)
@@ -547,6 +547,16 @@ class TelegramAPI:
         if reply_to_message_id is not None:
             payload["reply_parameters"] = {"message_id": int(reply_to_message_id)}
         result = self.call("sendMessage", payload, timeout=30)
+        return result if isinstance(result, dict) else {}
+
+    def set_message_reaction(self, chat_id: int, message_id: int,
+                             emoji: str | None = None) -> dict:
+        """Set (or, with emoji=None/empty, remove) this bot's reaction on a
+        message via setMessageReaction. Bots can set a single emoji reaction."""
+        reaction = [{"type": "emoji", "emoji": emoji}] if emoji else []
+        result = self.call("setMessageReaction", {
+            "chat_id": chat_id, "message_id": int(message_id), "reaction": reaction,
+        }, timeout=30)
         return result if isinstance(result, dict) else {}
 
     def edit_message_text(self, chat_id: int, message_id: int, text: str,
@@ -1848,7 +1858,7 @@ class Broker:
                  answer_callback=None, edit_message=None, typing_sender=None,
                  file_sender=None, media_downloader=None, steam_checker=None,
                  tts_client=None, discord_sender=None, voice_sender=None,
-                 photo_sender=None):
+                 photo_sender=None, reaction_sender=None):
         """sender: async callable(chat_id:int, text:str, reply_markup=None) -> dict.
         deliverer: optional async callable(session_id:str, msg:Inbound) -> bool
         injecting the message into the OpenCode session (see SessionDeliverer).
@@ -1874,6 +1884,7 @@ class Broker:
         self._discord_sender = discord_sender or discord_send_file_sync
         self._voice_sender = voice_sender
         self._photo_sender = photo_sender
+        self._reaction_sender = reaction_sender
         self._steam_check_cache: tuple[float, dict] | None = None  # (ts, last result dict)
         self._steam_check_lock = asyncio.Lock()
         self.session_id: str | None = None   # last OpenCode sessionID seen via _meta
@@ -2452,6 +2463,37 @@ class Broker:
                 "steam_friend_check": ("passed" if self.config.steam_friend_check_ids
                                        else "disabled")}
 
+    async def send_reaction(self, emoji: str | None, message_id: int,
+                            target: str | None = None,
+                            from_session: str | None = None) -> dict:
+        """React to a message with a single emoji (or remove this bot's
+        reaction when emoji is None/empty) via setMessageReaction."""
+        if self._reaction_sender is None:
+            raise BrokerError(
+                "reaction sending is not wired in this process "
+                "(only the owner daemon can send reactions)"
+            )
+        try:
+            mid = int(message_id)
+        except (TypeError, ValueError):
+            raise BrokerError(f"invalid message_id: {message_id!r}")
+        if mid <= 0:
+            raise BrokerError(f"invalid message_id: {message_id!r}")
+        emo = (emoji or "").strip() or None
+        await self._ensure_steam_friends_ok()
+        sid = from_session or self.session_id
+        chat_id, kind = self.resolve_target(target, sid)
+        try:
+            res = await self._reaction_sender(chat_id, mid, emo)
+        except TypeError:
+            res = await self._reaction_sender(chat_id, mid, emo, None)
+        if isinstance(res, dict) and res.get("message_id") is not None:
+            self._stop_typing(chat_id)  # a reaction also answers the typing window
+        return {"chat_id": chat_id, "target": kind, "message_id": mid,
+                "emoji": emo, "from_session": sid,
+                "steam_friend_check": ("passed" if self.config.steam_friend_check_ids
+                                       else "disabled")}
+
     async def send_voice_message(self, path: str | Path, target: str | None = None,
                                  caption: str | None = None,
                                  from_session: str | None = None,
@@ -2742,7 +2784,8 @@ class Broker:
         if replied_sid:
             msg.target_session = replied_sid
 
-        if self.pending is not None and msg.chat_id == self.pending.chat_id:
+        is_reaction = stripped.startswith("[reaction]")
+        if not is_reaction and self.pending is not None and msg.chat_id == self.pending.chat_id:
             if (
                 replied_sid is None
                 or self.pending.from_session is None
@@ -2944,6 +2987,7 @@ class Broker:
             },
             "file_sending": self._file_sender is not None,
             "photo_sending": self._photo_sender is not None,
+            "reaction_sending": self._reaction_sender is not None,
             "media_downloading": self._media_downloader is not None,
             "tts": {
                 "enabled": bool(self._tts_client is not None
@@ -3152,6 +3196,76 @@ def update_to_inbound(update: dict, cfg: Config, bot_id: int | None,
                        reply_media=reply_media, reply_text=reply_text,
                        reply_from=reply_from, **author)
     return None
+
+
+def parse_message_reaction(update: dict, cfg: Config) -> Inbound | None:
+    """Parse a message_reaction update into an Inbound pseudo-message.
+
+    Delivered only for reactions by the owner (DM) or group-allowlisted
+    users (incl. allowlisted bots) in the allowed group. The poller
+    additionally filters to reactions on this bot's own sent messages
+    (broker.sent_message_sessions) before handing off, so reactions to
+    other people's messages don't reach the agent. is_ping=False keeps
+    the queued-ack spam out; text starts with "[reaction]" so
+    handle_inbound never consumes it as an ask_user answer."""
+    mr = update.get("message_reaction")
+    if not isinstance(mr, dict):
+        return None
+    chat = mr.get("chat") or {}
+    user = mr.get("user") or {}
+    sender_chat = mr.get("sender_chat") or {}
+    user_id = user.get("id") or sender_chat.get("id")
+    chat_id = chat.get("id")
+    chat_type = chat.get("type") or ""
+    if user_id is None or chat_id is None:
+        return None
+    is_main_user = user_id == cfg.allowed_user_id
+    is_group_user = user_id in cfg.current_group_allowed_user_ids()
+    if user.get("is_bot") and not is_group_user:
+        return None
+    if chat_type == "private":
+        if not is_main_user:
+            return None
+    elif chat_type in {"group", "supergroup"}:
+        if not (is_main_user or is_group_user):
+            return None
+        if cfg.allowed_chat_id is None or chat_id != cfg.allowed_chat_id:
+            return None
+    else:
+        return None
+
+    def _fmt(reactions) -> str:
+        parts: list[str] = []
+        for r in reactions or []:
+            if not isinstance(r, dict):
+                continue
+            t = r.get("type")
+            if t == "emoji":
+                parts.append(r.get("emoji") or "?")
+            elif t == "custom_emoji":
+                parts.append(f"[custom_emoji:{r.get('custom_emoji_id')}]")
+            elif t == "paid":
+                parts.append("[paid]")
+            else:
+                parts.append(f"[{t}]")
+        return " ".join(parts) or "(none)"
+
+    new_r = _fmt(mr.get("new_reaction"))
+    old_r = _fmt(mr.get("old_reaction"))
+    target_mid = mr.get("message_id")
+    author_name = " ".join(
+        x for x in (user.get("first_name"), user.get("last_name")) if x
+    ).strip() or sender_chat.get("title") or None
+    author_username = user.get("username") or None
+    who = f"@{author_username}" if author_username else (author_name or str(user_id))
+    text = (f"[reaction] {who} reacted {new_r} (was: {old_r}) "
+            f"to message {target_mid}")
+    return Inbound(text=text, chat_id=chat_id, chat_type=chat_type,
+                   user_id=user_id, message_id=target_mid,
+                   at=float(mr.get("date") or time.time()), is_ping=False,
+                   reply_to_message_id=target_mid,
+                   author_name=author_name, author_username=author_username,
+                   is_owner=is_main_user)
 
 
 def parse_callback_query(update: dict, cfg: Config) -> CallbackQuery | None:
@@ -3368,6 +3482,12 @@ class Poller:
                 inbound = update_to_inbound(
                     update, self.cfg, self.api.bot_id, self.api.bot_username
                 )
+                if inbound is None:
+                    rxn = parse_message_reaction(update, self.cfg)
+                    # Only reactions on this bot's own sent messages are
+                    # delivered to the agent (loop/noise guard).
+                    if rxn is not None and rxn.message_id in self.broker.sent_message_sessions:
+                        inbound = rxn
                 if inbound is not None:
                     self._mark_media_not_downloaded(inbound)
                     tag = await self.broker.handle_inbound(inbound)
@@ -3486,6 +3606,25 @@ TOOLS = [
                                         "description": "Thread as a reply to this message id (default: latest inbound in the target chat)."},
             },
             "required": ["path"],
+        },
+    },
+    {
+        "name": "send_reaction",
+        "description": (
+            "React to a Telegram message with a single emoji (setMessageReaction; "
+            "auto-target like send_message). Omit emoji or pass empty to remove "
+            "this bot's reaction. Use sparingly — for acks/agreement when a full "
+            "reply isn't needed."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "emoji": {"type": "string", "description": "Single emoji to react with (e.g. ❤️, 👍, 🔥). Omit/empty to remove this bot's reaction."},
+                "message_id": {"type": "integer", "description": "Id of the message to react to, in the target chat."},
+                "target": {"type": "string", "enum": ["auto", "dm", "group"], "default": "auto",
+                           "description": "auto (default): this session's most recent inbound chat, else DM."},
+            },
+            "required": ["message_id"],
         },
     },
     {
@@ -3664,6 +3803,14 @@ async def dispatch_tool(broker: Broker, name: str, args: dict, session_id: str |
             caption=args.get("caption"),
             from_session=session_id,
             reply_to_message_id=args.get("reply_to_message_id"),
+        )
+    if name == "send_reaction":
+        await b._refresh_api_sessions()
+        return await b.send_reaction(
+            emoji=args.get("emoji") or None,
+            message_id=args.get("message_id"),
+            target=args.get("target") or None,
+            from_session=session_id,
         )
     if name == "download_media":
         return await b.download_media(
@@ -4145,6 +4292,11 @@ async def serve(cfg: Config) -> int:
                                              reply_to_message_id=reply_to_message_id)
             )
 
+        async def reaction_sender(chat_id: int, message_id: int, emoji: str | None) -> dict:
+            return await loop.run_in_executor(
+                None, lambda: api.set_message_reaction(chat_id, message_id, emoji)
+            )
+
         async def media_downloader(ref: MediaRef, key: str) -> MediaRef:
             await loop.run_in_executor(
                 None, lambda: download_media_ref_sync(api, cfg.download_dir, ref, key)
@@ -4168,7 +4320,7 @@ async def serve(cfg: Config) -> int:
                                              reply_to_message_id=reply_to_message_id)
             )
 
-        broker = Broker(cfg, sender, deliverer, answer_callback, edit_message, typing_sender, file_sender, media_downloader, steam_checker=steam_checker, tts_client=BaTTSClient(cfg), voice_sender=voice_sender, photo_sender=photo_sender)
+        broker = Broker(cfg, sender, deliverer, answer_callback, edit_message, typing_sender, file_sender, media_downloader, steam_checker=steam_checker, tts_client=BaTTSClient(cfg), voice_sender=voice_sender, photo_sender=photo_sender, reaction_sender=reaction_sender)
         poller = Poller(cfg, api, broker)
         if poller._first_run:
             await poller.drain_backlog()

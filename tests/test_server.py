@@ -312,6 +312,41 @@ class TestFilter(unittest.TestCase):
         upd3["message"]["from"]["is_bot"] = True
         self.assertIsNone(srv.update_to_inbound(upd3, cfg, BOT_ID, BOT_NAME))
 
+    def test_message_reaction_parsing(self):
+        cfg = make_cfg(group_allowed_user_ids=(829192684, 777000111))
+
+        def rxn(user_id, new_r, old_r=None, is_bot=False,
+                chat_id=GROUP, chat_type="supergroup", mid=555):
+            return {"update_id": 99, "message_reaction": {
+                "chat": {"id": chat_id, "type": chat_type},
+                "message_id": mid, "date": 1700000000,
+                "user": {"id": user_id, "is_bot": is_bot,
+                         "first_name": "U", "username": "someone"},
+                "new_reaction": new_r, "old_reaction": old_r or []}}
+
+        # allowlisted group user reaction -> inbound pseudo-message, not a ping
+        m = srv.parse_message_reaction(
+            rxn(829192684, [{"type": "emoji", "emoji": "❤️"}]), cfg)
+        self.assertIsNotNone(m)
+        self.assertIn("❤️", m.text)
+        self.assertIn("555", m.text)
+        self.assertFalse(m.is_ping)
+        self.assertEqual(m.message_id, 555)
+        # allowlisted bot reactor -> delivered (bot-to-bot reactions)
+        m2 = srv.parse_message_reaction(
+            rxn(777000111, [{"type": "emoji", "emoji": "👍"}], is_bot=True), cfg)
+        self.assertIsNotNone(m2)
+        # stranger reactor -> dropped
+        self.assertIsNone(srv.parse_message_reaction(
+            rxn(999999, [{"type": "emoji", "emoji": "❤️"}]), cfg))
+        # non-allowlisted bot reactor -> dropped
+        self.assertIsNone(srv.parse_message_reaction(
+            rxn(888000222, [{"type": "emoji", "emoji": "❤️"}], is_bot=True), cfg))
+        # stranger DM reaction -> dropped (DM is owner-only)
+        self.assertIsNone(srv.parse_message_reaction(
+            rxn(999999, [{"type": "emoji", "emoji": "❤️"}],
+                chat_id=999999, chat_type="private"), cfg))
+
     def test_wrong_group_ignored(self):
         m = srv.update_to_inbound(
             make_update(f"@{BOT_NAME} hi", chat_id=-999, chat_type="supergroup"),
@@ -745,6 +780,33 @@ class TestBrokerAsync(unittest.IsolatedAsyncioTestCase):
         b2 = srv.Broker(make_cfg(), Recorder(), FakeDeliverer(), file_sender=fs)
         with self.assertRaises(srv.BrokerError):
             await b2.send_file("/nonexistent/nope.zip")
+
+    async def test_send_reaction_records_and_unwired(self):
+        calls = []
+
+        async def fake_reaction_sender(chat_id, message_id, emoji=None):
+            calls.append((chat_id, message_id, emoji))
+            return {"message_id": message_id}
+
+        b = srv.Broker(make_cfg(), Recorder(), FakeDeliverer(),
+                       reaction_sender=fake_reaction_sender)
+        res = await b.send_reaction("❤️", 4242, target="group",
+                                    from_session="ses_aaaaaaaaaaaa1")
+        self.assertEqual(res["chat_id"], GROUP)
+        self.assertEqual(res["message_id"], 4242)
+        self.assertEqual(res["emoji"], "❤️")
+        self.assertEqual(calls, [(GROUP, 4242, "❤️")])
+        # empty emoji removes the bot's reaction (passes None through)
+        await b.send_reaction(None, 4242, target="group")
+        self.assertEqual(calls[-1], (GROUP, 4242, None))
+        # unwired broker + bad ids fail cleanly
+        b2 = srv.Broker(make_cfg(), Recorder(), FakeDeliverer())
+        with self.assertRaises(srv.BrokerError):
+            await b2.send_reaction("❤️", 4242)
+        with self.assertRaises(srv.BrokerError):
+            await b.send_reaction("❤️", 0)
+        with self.assertRaises(srv.BrokerError):
+            await b.send_reaction("❤️", "nope")
 
     async def test_auto_target_answers_in_origin_chat(self):
         rec = Recorder()
@@ -1963,7 +2025,7 @@ class TestEndToEnd(unittest.TestCase):
                 client.send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
                 tools = client.wait_for_id(2)["result"]["tools"]
                 self.assertEqual({t["name"] for t in tools},
-                                 {"ask_user", "send_message", "send_file", "send_photo", "download_media", "check_inbox", "wait_for_message", "check_update", "status", "tts_list_voices", "tts_speak", "send_aoba_discord_message"})
+                                 {"ask_user", "send_message", "send_file", "send_photo", "send_reaction", "download_media", "check_inbox", "wait_for_message", "check_update", "status", "tts_list_voices", "tts_speak", "send_aoba_discord_message"})
 
                 # blocking ask -> DM by default -> user replies -> answer returns
                 client.send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
