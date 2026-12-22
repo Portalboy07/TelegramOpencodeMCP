@@ -324,6 +324,16 @@ class Config:
     ask_timeout_sec: float = 0.0          # 0 = wait forever (no timeout)
     poll_timeout_sec: int = 25
     api_base: str = "https://api.telegram.org"
+    # Opt-in self-hosted Local Bot API (tdlib telegram-bot-api binary): when
+    # enabled, the owner daemon spawns the binary as a subprocess at startup
+    # (and kills it on shutdown) and talks to it at api_base=http://127.0.0.1:<port>
+    # instead of the cloud — lifting the 50MB upload limit to 2000MB.
+    local_bot_api: bool = False
+    bot_api_id: str = ""                    # TELEGRAM_API_ID (my.telegram.org/apps), never printed
+    bot_api_hash: str = ""                  # TELEGRAM_API_HASH, never printed
+    bot_api_bin: str = ""                   # TELEGRAM_BOT_API_BIN (default: telegram-bot-api on PATH)
+    bot_api_port: int = 8081
+    bot_api_dir: Path = field(default_factory=lambda: _state_dir() / "local-bot-api")
     state_file: Path = field(default_factory=lambda: _state_dir() / "state.json")
     lock_file: Path = field(default_factory=lambda: _state_dir() / "lock")
     daemon_socket: Path = field(default_factory=lambda: _state_dir() / "daemon.sock")
@@ -388,6 +398,10 @@ class Config:
         group_raw = os.environ.get("TELEGRAM_ALLOWED_CHAT_ID", "").strip()
         allowed_chat_id = int(group_raw) if group_raw else None
         api_base = os.environ.get("TELEGRAM_API_BASE", "https://api.telegram.org").rstrip("/")
+        local_bot_api = _env_bool("TELEGRAM_LOCAL_BOT_API", False)
+        bot_api_port = _env_int("TELEGRAM_BOT_API_PORT", 8081) or 8081
+        bot_api_dir = Path(os.environ.get("TELEGRAM_BOT_API_DIR", "").strip()
+                           or (_state_dir() / "local-bot-api")).expanduser()
         state_file = Path(os.environ.get("TELEGRAM_STATE_FILE", "") or (_state_dir() / "state.json")).expanduser()
         lock_file = Path(os.environ.get("TELEGRAM_LOCK_FILE", "") or (_state_dir() / "lock")).expanduser()
         daemon_socket = Path(os.environ.get("TELEGRAM_DAEMON_SOCKET", "") or (_state_dir() / "daemon.sock")).expanduser()
@@ -401,6 +415,12 @@ class Config:
             ask_timeout_sec=_env_float("TELEGRAM_ASK_TIMEOUT_SEC", 0.0),
             poll_timeout_sec=_env_int("TELEGRAM_POLL_TIMEOUT_SEC", 25) or 25,
             api_base=api_base,
+            local_bot_api=local_bot_api,
+            bot_api_id=os.environ.get("TELEGRAM_API_ID", "").strip(),
+            bot_api_hash=os.environ.get("TELEGRAM_API_HASH", "").strip(),
+            bot_api_bin=os.environ.get("TELEGRAM_BOT_API_BIN", "").strip(),
+            bot_api_port=bot_api_port,
+            bot_api_dir=bot_api_dir,
             state_file=state_file,
             lock_file=lock_file,
             daemon_socket=daemon_socket,
@@ -2387,8 +2407,12 @@ class Broker:
         if not p.is_file():
             raise BrokerError(f"file not found: {path}")
         size = p.stat().st_size
-        if size > 50 * 1024 * 1024:
-            raise BrokerError(f"file too large for Telegram sendDocument ({size} bytes > 50MB): {p}")
+        # Cloud Bot API caps uploads at 50MB; a self-hosted local server
+        # (api_base on loopback) raises that to 2000MB.
+        limit_mb = 2000 if self.config.api_base.startswith(
+            ("http://127.0.0.1", "http://localhost")) else 50
+        if size > limit_mb * 1024 * 1024:
+            raise BrokerError(f"file too large for Telegram sendDocument ({size} bytes > {limit_mb}MB): {p}")
         await self._ensure_steam_friends_ok()
         sid = from_session or self.session_id
         chat_id, kind = self.resolve_target(target, sid)
@@ -2987,6 +3011,7 @@ class Broker:
             },
             "file_sending": self._file_sender is not None,
             "photo_sending": self._photo_sender is not None,
+            "local_bot_api": bool(getattr(self.config, "local_bot_api", False)),
             "reaction_sending": self._reaction_sender is not None,
             "media_downloading": self._media_downloader is not None,
             "tts": {
@@ -4153,6 +4178,78 @@ def start_stdin_reader(queue: asyncio.Queue) -> None:
 # modes: --check, --discover, serve (default)
 # --------------------------------------------------------------------------
 
+def _local_bot_api_argv(cfg: Config) -> list[str]:
+    """Argv for the self-hosted telegram-bot-api binary (single process)."""
+    binary = cfg.bot_api_bin or "telegram-bot-api"
+    return [binary, f"--api-id={cfg.bot_api_id}", f"--api-hash={cfg.bot_api_hash}",
+            "--local", f"--http-port={cfg.bot_api_port}", f"--dir={cfg.bot_api_dir}"]
+
+
+def _start_local_bot_api(cfg: Config) -> subprocess.Popen | None:
+    """Spawn the local Bot API server subprocess (owner daemon only).
+
+    Returns the process, or None when local mode is disabled. Raises
+    SystemExit with an actionable message on missing keys/binary or if
+    the server dies/exits during startup health-wait. Child stdout/stderr
+    go to <bot_api_dir>/server.log — never the MCP stdio pipes."""
+    if not cfg.local_bot_api:
+        return None
+    if not cfg.bot_api_id or not cfg.bot_api_hash:
+        raise SystemExit(
+            "TELEGRAM_LOCAL_BOT_API=1 requires TELEGRAM_API_ID and "
+            "TELEGRAM_API_HASH in .env (from my.telegram.org/apps)")
+    binary = cfg.bot_api_bin or "telegram-bot-api"
+    resolved = shutil.which(binary) if "/" not in binary else (
+        binary if Path(binary).is_file() else None)
+    if not resolved:
+        raise SystemExit(
+            f"local Bot API binary not found: {binary!r} "
+            "(build tdlib/telegram-bot-api from source or set TELEGRAM_BOT_API_BIN)")
+    cfg.bot_api_dir.mkdir(parents=True, exist_ok=True)
+    log_path = cfg.bot_api_dir / "server.log"
+    log_fh = open(log_path, "ab")
+    log("starting local Bot API server:", " ".join(_local_bot_api_argv(cfg)[:1] +
+          [a.split("=", 1)[0] + "=***" if "hash" in a else a
+           for a in _local_bot_api_argv(cfg)[1:]]))
+    proc = subprocess.Popen(_local_bot_api_argv(cfg), stdout=log_fh,
+                            stderr=subprocess.STDOUT, cwd=str(cfg.bot_api_dir))
+    health_url = f"http://127.0.0.1:{cfg.bot_api_port}/"
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            try:
+                tail = log_path.read_text(encoding="utf-8", errors="replace")[-800:]
+            except OSError:
+                tail = ""
+            raise SystemExit(
+                f"local Bot API server exited early (rc={proc.returncode}); "
+                f"last log lines:\n{tail}")
+        try:
+            with urllib.request.urlopen(health_url, timeout=2) as resp:
+                resp.read(64)
+            log(f"local Bot API server up on port {cfg.bot_api_port} (pid {proc.pid})")
+            return proc
+        except Exception:
+            time.sleep(0.5)
+    raise SystemExit(
+        f"local Bot API server did not answer on {health_url} within 30s; "
+        f"see {log_path}")
+
+
+def _stop_local_bot_api(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    except Exception as e:
+        log("local Bot API stop failed (non-fatal):", e)
+
+
 def mode_check(cfg: Config) -> int:
     api = TelegramAPI(cfg.token, cfg.api_base)
     me = api.get_me()
@@ -4255,7 +4352,13 @@ async def serve(cfg: Config) -> int:
             raise
         log(f"singleton lock acquired: {cfg.lock_file}")
     daemon: DaemonLink | None = None
+    local_proc: subprocess.Popen | None = None
     try:
+        if cfg.local_bot_api:
+            local_proc = _start_local_bot_api(cfg)
+            if cfg.api_base == "https://api.telegram.org":
+                cfg.api_base = f"http://127.0.0.1:{cfg.bot_api_port}"
+                log(f"local Bot API: api_base -> {cfg.api_base}")
         api = TelegramAPI(cfg.token, cfg.api_base)
         loop = asyncio.get_running_loop()
 
@@ -4384,6 +4487,7 @@ async def serve(cfg: Config) -> int:
                 pass
         return exit_code
     finally:
+        _stop_local_bot_api(local_proc)
         if daemon is not None:
             await daemon.close()
         if lock is not None:

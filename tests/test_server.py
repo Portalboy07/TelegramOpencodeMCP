@@ -73,6 +73,18 @@ class TestDotenvAndChunking(unittest.TestCase):
         self.assertEqual(parsed["D"], "x")
         self.assertEqual(parsed["EMPTY"], "")
 
+    def test_local_bot_api_argv(self):
+        cfg = make_cfg(local_bot_api=True, bot_api_id="12345",
+                       bot_api_hash="hash123", bot_api_bin="/opt/telegram-bot-api",
+                       bot_api_port=9999, bot_api_dir=Path("/tmp/tba-data"))
+        argv = srv._local_bot_api_argv(cfg)
+        self.assertEqual(argv[0], "/opt/telegram-bot-api")
+        self.assertIn("--api-id=12345", argv)
+        self.assertIn("--api-hash=hash123", argv)
+        self.assertIn("--local", argv)
+        self.assertIn("--http-port=9999", argv)
+        self.assertIn("--dir=/tmp/tba-data", argv)
+
     def test_chunking(self):
         chunks = srv.chunk_text("word " * 2000)
         self.assertTrue(all(len(c) <= 4096 for c in chunks))
@@ -807,6 +819,29 @@ class TestBrokerAsync(unittest.IsolatedAsyncioTestCase):
             await b.send_reaction("❤️", 0)
         with self.assertRaises(srv.BrokerError):
             await b.send_reaction("❤️", "nope")
+
+    async def test_send_file_large_local_vs_cloud(self):
+        sent = []
+
+        async def fs(chat_id, path, caption=None, parse_mode=None):
+            sent.append((chat_id, path))
+            return {"message_id": 9}
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "big.bin"
+            with open(p, "wb") as fh:
+                fh.truncate(51 * 1024 * 1024)
+            # cloud base: 51MB exceeds the 50MB Bot API upload limit
+            b_cloud = srv.Broker(make_cfg(), Recorder(), FakeDeliverer(),
+                                 file_sender=fs)
+            with self.assertRaises(srv.BrokerError):
+                await b_cloud.send_file(p, target="group")
+            # loopback (local Bot API) base: raised to 2000MB, passes the gate
+            b_local = srv.Broker(make_cfg(api_base="http://127.0.0.1:8081"),
+                                 Recorder(), FakeDeliverer(), file_sender=fs)
+            res = await b_local.send_file(p, target="group")
+            self.assertEqual(res["size"], 51 * 1024 * 1024)
+            self.assertEqual(len(sent), 1)
 
     async def test_auto_target_answers_in_origin_chat(self):
         rec = Recorder()
