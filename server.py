@@ -29,8 +29,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
 import collections
 import fcntl
+import hashlib
 import json
 import mimetypes
 import os
@@ -61,6 +63,9 @@ KNOWN_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
 DEFAULT_PROTOCOL = "2025-11-25"
 TG_TEXT_LIMIT = 4096
 CHAT_CONTEXT_TTL_SEC = 1800  # per-session last-inbound-chat memory for auto reply routing
+# Captured before .env is loaded: a real environment variable must keep priority
+# over the .env file even when the group allowlist is re-read at runtime.
+_REAL_GROUP_ALLOW_ENV = os.environ.get("TELEGRAM_GROUP_ALLOWED_USER_IDS")
 
 INSTRUCTIONS = (
     "PRIORITY #1 (scoped) — ANSWER TELEGRAM FIRST *ONLY IF* a DM/callback "
@@ -107,6 +112,11 @@ INSTRUCTIONS = (
     "the user replies in that chat; only ONE question can be pending at a time. "
     "send_message sends a fire-and-forget status update (auto-target, "
     "target='group' only if a group chat is configured). "
+    "STEAM GATE: if STEAM_FRIEND_CHECK_IDS is configured, send_message/"
+    "send_file/ask_user first verify via the Steam Web API that every listed "
+    "profile is public and friends with every other listed account; a failed "
+    "check raises BrokerError listing the problems and NOTHING is sent — relay "
+    "that report, do not retry-spam. "
     "User Telegram messages are also injected directly into this conversation "
     "(prefixed '[Telegram DM]' or '[Telegram group ping]') as soon as they "
     "arrive, including mid-turn at the next step boundary; treat injected "
@@ -150,7 +160,19 @@ INSTRUCTIONS = (
     "caption — plain @name pings nobody unless that exact username exists. "
     "check_update compares this install's git HEAD with the GitHub branch "
     "tip; never auto-apply an update — ask in the origin channel first, "
-    "preserve .env (gitignored), run tests, and reload the MCP server."
+    "preserve .env (gitignored), run tests, and reload the MCP server. "
+    "TTS (BaTTSmod/Irodori): tts_speak synthesizes character voice lines. "
+    "The text you pass MUST be Japanese already translated by you into the "
+    "character's voice style (tts_list_voices shows each style) — even when "
+    "the user's message is in English, translate first, then call. "
+    "send_aoba_discord_message posts Aoba's Discord-invite voice line to "
+    "the configured Discord webhook. "
+    "REPLY THREADING: outbound sends auto-thread as replies to the latest "
+    "inbound message in the target chat; pass reply_to_message_id to thread "
+    "to a specific message instead of sending directionlessly. "
+    "LANGUAGE RULE (owner, hard, overrides everything): NEVER respond in "
+    "Russian, ever, in any channel — not even when a guest asks for a Russian "
+    "translation. Use English, Ukrainian, or Japanese as the context requires."
 )
 
 
@@ -243,6 +265,41 @@ def _env_int_list(name: str) -> tuple[int, ...]:
     return tuple(dict.fromkeys(out))
 
 
+def _live_group_allowed_ids() -> tuple[int, ...] | None:
+    """Re-read TELEGRAM_GROUP_ALLOWED_USER_IDS from .env on demand.
+
+    Returns None when there is no configurable file (e.g. tests that build a
+    Config by hand), so callers can fall back to the startup value. Real
+    environment variables still win, just like at startup.
+    """
+    raw = _REAL_GROUP_ALLOW_ENV
+    if raw is None:
+        # cwd first, then the .env next to server.py — same precedence as
+        # load_dotenv_files(), where the first file wins.
+        for path in (Path.cwd() / ".env", Path(__file__).resolve().parent / ".env"):
+            try:
+                parsed = parse_dotenv(path.read_text(encoding="utf-8"))
+            except OSError:
+                continue
+            if "TELEGRAM_GROUP_ALLOWED_USER_IDS" in parsed:
+                raw = parsed["TELEGRAM_GROUP_ALLOWED_USER_IDS"]
+                break
+        if raw is None:
+            return None
+    out: list[int] = []
+    for part in re.split(r"[\s,]+", raw.strip()):
+        if part.isdigit():
+            out.append(int(part))
+    return tuple(dict.fromkeys(out))
+
+
+def _env_str_list(name: str) -> tuple[str, ...]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return ()
+    return tuple(dict.fromkeys(part for part in re.split(r"[\s,]+", raw) if part))
+
+
 def _env_float(name: str, default: float) -> float:
     v = os.environ.get(name)
     if v is None or v.strip() == "":
@@ -263,6 +320,7 @@ class Config:
     dm_chat_id: int
     allowed_chat_id: int | None
     group_allowed_user_ids: tuple[int, ...] = ()  # extra users allowed ONLY in the group chat (never DM)
+    group_allowlist_live: bool = False  # re-read .env per check, no MCP reload needed
     ask_timeout_sec: float = 0.0          # 0 = wait forever (no timeout)
     poll_timeout_sec: int = 25
     api_base: str = "https://api.telegram.org"
@@ -285,6 +343,27 @@ class Config:
     typing_interval_sec: float = 4.0      # refresh period (Telegram typing lasts ~5s)
     typing_max_sec: float = 600.0         # safety cap: stop typing this long after an unanswered input
     background_on_message: bool = True    # Ctrl+B foreground tools when a TG msg arrives mid-job
+    # Opt-in pre-send Steam gate: when steam_friend_check_ids is non-empty,
+    # every outbound send first verifies (via the Steam Web API) that each
+    # listed profile is public and friends with every other listed account.
+    steam_api_key: str = ""               # STEAM_API_KEY (.env/env only, never printed)
+    steam_api_base: str = "https://api.steampowered.com"
+    steam_friend_check_ids: tuple[str, ...] = ()  # SteamID64s or profile/vanity URLs
+    steam_friend_check_ttl_sec: float = 300.0     # cache window for a completed check
+    # BaTTSmod TTS (Irodori via speech.cpp): character voices from
+    # <ba_tts_dir>/voices/speakers.json; speech server is spawned if down.
+    ba_tts_dir: Path = field(default_factory=lambda: Path("/mnt/FedoraHDD/Projects/BaTTSmod"))
+    ba_tts_server_url: str = "http://127.0.0.1:8090"
+    ba_tts_model: str = "irodori-tts-v5-mf"
+    ba_tts_device: str = ""                       # "" = server default, then CPU fallback
+    discord_webhook_url: str = ""                 # DISCORD_WEBHOOK_URL (.env/env only, never printed)
+
+    def current_group_allowed_user_ids(self) -> tuple[int, ...]:
+        """Group-only extras, re-read from .env when live reload is enabled."""
+        if not self.group_allowlist_live:
+            return self.group_allowed_user_ids
+        live = _live_group_allowed_ids()
+        return self.group_allowed_user_ids if live is None else live
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -341,6 +420,18 @@ class Config:
             typing_interval_sec=max(0.5, _env_float("TELEGRAM_TYPING_INTERVAL_SEC", 4.0)),
             typing_max_sec=max(10.0, _env_float("TELEGRAM_TYPING_MAX_SEC", 600.0)),
             background_on_message=_env_bool("TELEGRAM_BACKGROUND_ON_MESSAGE", True),
+            steam_api_key=os.environ.get("STEAM_API_KEY", "").strip(),
+            steam_api_base=(os.environ.get("STEAM_API_BASE", "").strip().rstrip("/")
+                            or "https://api.steampowered.com"),
+            steam_friend_check_ids=_env_str_list("STEAM_FRIEND_CHECK_IDS"),
+            steam_friend_check_ttl_sec=max(0.0, _env_float("STEAM_FRIEND_CHECK_TTL_SEC", 300.0)),
+            ba_tts_dir=Path(os.environ.get("BA_TTS_DIR", "").strip()
+                            or "/mnt/FedoraHDD/Projects/BaTTSmod").expanduser(),
+            ba_tts_server_url=(os.environ.get("BA_TTS_SERVER_URL", "").strip().rstrip("/")
+                               or "http://127.0.0.1:8090"),
+            ba_tts_model=os.environ.get("BA_TTS_MODEL", "").strip() or "irodori-tts-v5-mf",
+            ba_tts_device=os.environ.get("BA_TTS_DEVICE", "").strip(),
+            discord_webhook_url=os.environ.get("DISCORD_WEBHOOK_URL", "").strip(),
         )
         return cfg
 
@@ -446,12 +537,15 @@ class TelegramAPI:
         return result if isinstance(result, list) else []
 
     def send_message(self, chat_id: int, text: str, reply_markup: dict | None = None,
-                     parse_mode: str | None = None) -> dict:
+                     parse_mode: str | None = None,
+                     reply_to_message_id: int | None = None) -> dict:
         payload: dict = {"chat_id": chat_id, "text": text}
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         if parse_mode:
             payload["parse_mode"] = parse_mode
+        if reply_to_message_id is not None:
+            payload["reply_parameters"] = {"message_id": int(reply_to_message_id)}
         result = self.call("sendMessage", payload, timeout=30)
         return result if isinstance(result, dict) else {}
 
@@ -489,7 +583,8 @@ class TelegramAPI:
         return dest.stat().st_size
 
     def send_document(self, chat_id: int, file_path: str | Path, caption: str | None = None,
-                      parse_mode: str | None = None, timeout: float = 120) -> dict:
+                      parse_mode: str | None = None, timeout: float = 120,
+                      reply_to_message_id: int | None = None) -> dict:
         """Upload a local file as a Telegram document (multipart/form-data)."""
         path = Path(file_path)
         data = path.read_bytes()
@@ -506,6 +601,8 @@ class TelegramAPI:
             _field("caption", caption[:1024])
         if parse_mode:
             _field("parse_mode", parse_mode)
+        if reply_to_message_id is not None:
+            _field("reply_parameters", json.dumps({"message_id": int(reply_to_message_id)}))
         mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         parts.append(
             f'--{boundary}\r\nContent-Disposition: form-data; name="document"; '
@@ -539,9 +636,616 @@ class TelegramAPI:
         result = body.get("result")
         return result if isinstance(result, dict) else {}
 
+    def send_photo(self, chat_id: int, file_path: str | Path, caption: str | None = None,
+                   parse_mode: str | None = None, timeout: float = 120,
+                   reply_to_message_id: int | None = None) -> dict:
+        """Upload a local image file as a Telegram photo (sendPhoto, inline
+        image rather than a document attachment)."""
+        path = Path(file_path)
+        data = path.read_bytes()
+        boundary = "----telegram-mcp-" + uuid.uuid4().hex
+        parts: list[bytes] = []
+
+        def _field(name: str, value: str) -> None:
+            parts.append(
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+            )
+
+        _field("chat_id", str(chat_id))
+        if caption:
+            _field("caption", caption[:1024])
+        if parse_mode:
+            _field("parse_mode", parse_mode)
+        if reply_to_message_id is not None:
+            _field("reply_parameters", json.dumps({"message_id": int(reply_to_message_id)}))
+        mime = mimetypes.guess_type(path.name)[0] or "image/jpeg"
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; '
+            f'filename="{path.name}"\r\nContent-Type: {mime}\r\n\r\n'.encode()
+        )
+        parts.append(data)
+        parts.append(f"\r\n--{boundary}--\r\n".encode())
+        req = urllib.request.Request(
+            f"{self._url_base}/sendPhoto",
+            data=b"".join(parts),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")[:500]
+            except Exception:
+                pass
+            raise TelegramError(f"Telegram sendPhoto failed: HTTP {e.code} {detail}", e.code)
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise TelegramError(f"Telegram sendPhoto network error: {e}")
+        if not body.get("ok"):
+            raise TelegramError(
+                f"Telegram sendPhoto failed: {body.get('description', body)}",
+                body.get("error_code"),
+            )
+        result = body.get("result")
+        return result if isinstance(result, dict) else {}
+
+    def send_voice(self, chat_id: int, file_path: str | Path, caption: str | None = None,
+                   parse_mode: str | None = None, timeout: float = 120,
+                   reply_to_message_id: int | None = None) -> dict:
+        """Upload a local file as a Telegram voice message (sendVoice)."""
+        path = Path(file_path)
+        data = path.read_bytes()
+        boundary = "----telegram-mcp-" + uuid.uuid4().hex
+        parts: list[bytes] = []
+
+        def _field(name: str, value: str) -> None:
+            parts.append(
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+            )
+
+        _field("chat_id", str(chat_id))
+        if caption:
+            _field("caption", caption[:1024])
+        if parse_mode:
+            _field("parse_mode", parse_mode)
+        if reply_to_message_id is not None:
+            _field("reply_parameters", json.dumps({"message_id": int(reply_to_message_id)}))
+        mime = mimetypes.guess_type(path.name)[0] or "audio/ogg"
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="voice"; '
+            f'filename="{path.name}"\r\nContent-Type: {mime}\r\n\r\n'.encode()
+        )
+        parts.append(data)
+        parts.append(f"\r\n--{boundary}--\r\n".encode())
+        req = urllib.request.Request(
+            f"{self._url_base}/sendVoice",
+            data=b"".join(parts),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")[:500]
+            except Exception:
+                pass
+            raise TelegramError(f"Telegram sendVoice failed: HTTP {e.code} {detail}", e.code)
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise TelegramError(f"Telegram sendVoice network error: {e}")
+        if not body.get("ok"):
+            raise TelegramError(
+                f"Telegram sendVoice failed: {body.get('description', body)}",
+                body.get("error_code"),
+            )
+        result = body.get("result")
+        return result if isinstance(result, dict) else {}
+
     def send_chat_action(self, chat_id: int, action: str = "typing") -> dict:
         result = self.call("sendChatAction", {"chat_id": chat_id, "action": action}, timeout=15)
         return result if isinstance(result, dict) else {}
+
+
+class SteamError(Exception):
+    def __init__(self, message: str, error_code: int | None = None):
+        super().__init__(message)
+        self.error_code = error_code
+
+
+class SteamAPI:
+    """Tiny synchronous Steam Web API client (stdlib urllib only).
+
+    The API key is sent as the `key` query parameter and is scrubbed from
+    every error message before it can reach logs/tool results.
+    """
+
+    def __init__(self, api_key: str, api_base: str = "https://api.steampowered.com",
+                 timeout: float = 15):
+        self.api_key = (api_key or "").strip()
+        self._base = (api_base or "https://api.steampowered.com").rstrip("/")
+        self._timeout = timeout
+
+    def _get(self, path: str, params: dict | None = None) -> dict:
+        query = dict(params or {})
+        query["key"] = self.api_key
+        query.setdefault("format", "json")
+        url = f"{self._base}/{path.lstrip('/')}?{urllib.parse.urlencode(query)}"
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                pass
+            if self.api_key:
+                detail = detail.replace(self.api_key, "***")
+            raise SteamError(f"Steam {path} failed: HTTP {e.code} {detail}".strip(), e.code)
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            raise SteamError(f"Steam {path} network/error: {e}")
+        return body if isinstance(body, dict) else {}
+
+    def resolve_vanity_url(self, vanity: str) -> str:
+        data = self._get("ISteamUser/ResolveVanityURL/v0001/", {"vanityurl": vanity})
+        resp = data.get("response") or {}
+        steamid = str(resp.get("steamid") or "")
+        if resp.get("success") != 1 or not steamid.isdigit():
+            raise SteamError(f"Steam vanity {vanity!r} did not resolve to a profile")
+        return steamid
+
+    def get_player_summaries(self, steamids) -> dict[str, dict]:
+        ids = [str(s) for s in steamids]
+        out: dict[str, dict] = {}
+        for i in range(0, len(ids), 100):
+            batch = ids[i:i + 100]
+            if not batch:
+                continue
+            data = self._get("ISteamUser/GetPlayerSummaries/v0002/",
+                             {"steamids": ",".join(batch)})
+            for player in (data.get("response") or {}).get("players") or []:
+                if isinstance(player, dict) and player.get("steamid") is not None:
+                    out[str(player["steamid"])] = player
+        return out
+
+    def get_friend_ids(self, steamid: str) -> set[str]:
+        data = self._get("ISteamUser/GetFriendList/v0001/",
+                         {"steamid": str(steamid), "relationship": "friend"})
+        friends = (data.get("friendslist") or {}).get("friends") or []
+        return {str(f["steamid"]) for f in friends
+                if isinstance(f, dict) and f.get("steamid") is not None}
+
+
+class BaTTSError(Exception):
+    pass
+
+
+_JP_RE = re.compile(r"[぀-ヿ一-鿿㐀-䶿]")
+DEFAULT_AOBA_DISCORD_JP = (
+    "あのっ、ディスコードのサーバーがあるんですけど……よかったら参加してね……ま、待ってます、ですけど……"
+)
+
+
+def _to_voice_ogg_sync(path: Path) -> Path:
+    """Convert an audio file to ogg/opus (Telegram voice format) via ffmpeg.
+    Returns the original path when conversion is unavailable or fails."""
+    p = Path(path)
+    if p.suffix.lower() == ".ogg":
+        return p
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return p
+    dest = p.with_suffix(".ogg")
+    try:
+        r = subprocess.run([ffmpeg, "-v", "error", "-y", "-i", str(p),
+                            "-ac", "1", "-c:a", "libopus", "-b:a", "32k", str(dest)],
+                           capture_output=True, timeout=120)
+        if r.returncode == 0 and dest.is_file() and dest.stat().st_size > 0:
+            return dest
+    except Exception:
+        pass
+    return p
+
+
+def discord_send_file_sync(webhook_url: str, path: str | Path, content: str = "") -> dict:
+    """POST a file to a Discord webhook (multipart). The webhook URL is a
+    secret: it is never included in errors or logs."""
+    url = (webhook_url or "").strip()
+    if not url:
+        raise BaTTSError(
+            "DISCORD_WEBHOOK_URL is not set. Create a webhook in your Discord "
+            "server settings (Integrations -> Webhooks) and put its URL in .env "
+            "next to server.py — never paste it in chat.")
+    p = Path(path)
+    data = p.read_bytes()
+    boundary = "----telegram-mcp-tts-" + uuid.uuid4().hex
+    payload = json.dumps({"content": (content or "")[:2000]}, ensure_ascii=False)
+    body = b"".join([
+        f'--{boundary}\r\nContent-Disposition: form-data; name="payload_json"\r\n'
+        f"Content-Type: application/json\r\n\r\n{payload}\r\n".encode("utf-8"),
+        f'--{boundary}\r\nContent-Disposition: form-data; name="files[0]"; '
+        f'filename="{p.name}"\r\nContent-Type: audio/mpeg\r\n\r\n'.encode("utf-8"),
+        data,
+        f"\r\n--{boundary}--\r\n".encode("utf-8"),
+    ])
+    sep = "&" if "?" in url else "?"
+    req = urllib.request.Request(
+        f"{url}{sep}wait=true", data=body, method="POST",
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            return {"status": resp.status, "response": json.loads(raw)[:1] if raw else {}}
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", "replace")[:300]
+        except Exception:
+            pass
+        raise BaTTSError(f"Discord webhook failed: HTTP {e.code} {detail}".strip())
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise BaTTSError(f"Discord webhook network error: {e}")
+
+
+class BaTTSClient:
+    """Irodori-TTS character voices via BaTTSmod's speech.cpp server.
+
+    Spawn-or-reuse: if a server answers at ba_tts_server_url it is reused
+    (missing voices are uploaded); otherwise one is spawned from
+    <ba_tts_dir>/speech-bin/speech (CPU retry if Vulkan never comes up).
+    All methods are synchronous; callers run them in an executor.
+    """
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self._speakers: dict | None = None
+        self._proc: subprocess.Popen | None = None
+        self._held_id: str | None = None
+        self._lock = threading.Lock()
+        self._ref_sha: dict[str, str] = {}
+        atexit.register(self.close)
+
+    @property
+    def root(self) -> Path:
+        return Path(self.cfg.ba_tts_dir).expanduser()
+
+    @property
+    def speech_bin(self) -> Path:
+        return self.root / "speech-bin" / "speech"
+
+    def enabled(self) -> bool:
+        return (self.root / "voices" / "speakers.json").is_file() and self.speech_bin.is_file()
+
+    def speakers(self) -> dict:
+        if self._speakers is None:
+            path = self.root / "voices" / "speakers.json"
+            if not path.is_file():
+                raise BaTTSError(
+                    f"BaTTSmod voices not found at {path} "
+                    "(set BA_TTS_DIR in .env to your BaTTSmod checkout)")
+            self._speakers = json.loads(path.read_text(encoding="utf-8"))
+        return self._speakers
+
+    def resolve_character(self, character: str) -> tuple[str, dict]:
+        """(voice_id, entry) for an id, English name, or Korean speaker token."""
+        s = self.speakers()
+        voices = s.get("voices") or {}
+        key = str(character or "").strip()
+        vid = None
+        if key in voices:
+            vid = key
+        elif key in (s.get("by_kr_name") or {}):
+            vid = s["by_kr_name"][key]
+        elif key.lower() in (s.get("by_name_en") or {}):
+            vid = s["by_name_en"][key.lower()]
+        if not vid or vid not in voices:
+            raise BaTTSError(
+                f"unknown BaTTS character {character!r}. Call tts_list_voices "
+                "to see available voice ids.")
+        return vid, voices[vid]
+
+    def list_voices(self, query: str | None = None) -> list[dict]:
+        s = self.speakers()
+        out = []
+        for vid, entry in sorted((s.get("voices") or {}).items()):
+            if query and query.lower() not in vid.lower():
+                continue
+            out.append({
+                "id": vid,
+                "style": entry.get("style"),
+                "has_reference": bool(entry.get("reference")),
+                "reference": entry.get("reference"),
+            })
+        return out
+
+    # -- speech.cpp server management -------------------------------------
+    def _get_json(self, path: str, timeout: float = 5) -> dict:
+        with urllib.request.urlopen(self.cfg.ba_tts_server_url.rstrip("/") + path,
+                                     timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _healthy(self) -> bool:
+        try:
+            self._get_json("/health", timeout=2)
+            models = self._get_json("/v1/models", timeout=5).get("data") or []
+            if models:
+                self._held_id = models[0].get("id") or self._held_id
+            return True
+        except Exception:
+            return False
+
+    def _voice_name(self, vid: str, ref_path: Path) -> str:
+        if vid not in self._ref_sha:
+            self._ref_sha[vid] = hashlib.sha256(ref_path.read_bytes()).hexdigest()[:12]
+        return f"ba-{vid}-{self._ref_sha[vid][:6]}"
+
+    def _upload_voice(self, name: str, wav_path: Path) -> None:
+        boundary = "----btts-" + uuid.uuid4().hex
+        wav = wav_path.read_bytes()
+        body = b"".join([
+            f'--{boundary}\r\nContent-Disposition: form-data; name="task"\r\n\r\nsynthesis\r\n'.encode(),
+            f'--{boundary}\r\nContent-Disposition: form-data; name="name"\r\n\r\n{name}\r\n'.encode(),
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+            f'filename="{name}.wav"\r\nContent-Type: audio/wav\r\n\r\n'.encode(),
+            wav, b"\r\n", f"--{boundary}--\r\n".encode(),
+        ])
+        req = urllib.request.Request(
+            self.cfg.ba_tts_server_url.rstrip("/") + "/speech/voices", data=body, method="POST",
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                resp.read()
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                pass
+            if e.code == 400 and "is already a voice" in detail:
+                return
+            raise BaTTSError(f"speech.cpp refused voice {name} ({e.code}): {detail}".strip())
+
+    def _ensure_server(self, needed: dict[str, Path]) -> None:
+        if self._healthy():
+            held = set()
+            try:
+                for m in self._get_json("/v1/models").get("data") or []:
+                    for v in ((m.get("speech") or {}).get("voices") or []):
+                        if isinstance(v, dict) and v.get("name"):
+                            held.add(v["name"])
+            except Exception:
+                pass
+            for name, ref in sorted(needed.items()):
+                if name not in held:
+                    self._upload_voice(name, ref)
+            return
+        parsed = urllib.parse.urlparse(self.cfg.ba_tts_server_url)
+        port = parsed.port or 8090
+        env = {**os.environ, "SPEECH_NO_UPDATE_CHECK": "1",
+               "SPEECH_MODEL_DIR": str(self.root / "models")}
+        attempts = list(dict.fromkeys([self.cfg.ba_tts_device or None, "CPU"]))
+        for device in attempts:
+            cmd = [str(self.speech_bin), "serve", self.cfg.ba_tts_model, "--port", str(port)]
+            if device:
+                cmd += ["--device", device]
+            for name, ref in sorted(needed.items()):
+                cmd += ["--add-voice", f"{name}={ref}"]
+            log("starting speech.cpp:", " ".join(cmd))
+            self._proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL)
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                if self._proc.poll() is not None:
+                    break
+                if self._healthy():
+                    return
+                time.sleep(1)
+            else:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                log(f"speech.cpp on {device or 'auto'} did not come up in 60s; trying next device")
+                continue
+            log(f"speech.cpp exited ({self._proc.returncode}) on {device or 'auto'}; trying next device")
+        raise BaTTSError(
+            "speech.cpp server did not come up (see BaTTSmod speech-bin). "
+            "Try BA_TTS_DEVICE=CPU in .env, or start the server yourself: "
+            f"SPEECH_MODEL_DIR={self.root / 'models'} {self.speech_bin} serve "
+            f"{self.cfg.ba_tts_model} --port {port}")
+
+    def close(self) -> None:
+        if self._proc:
+            try:
+                self._proc.terminate()
+            except Exception:
+                pass
+            self._proc = None
+
+    # -- synthesis ----------------------------------------------------------
+    def speak_sync(self, character: str, text: str, style: str | None = None,
+                   mood: str | None = None, seed: int = 1) -> Path:
+        with self._lock:
+            vid, entry = self.resolve_character(character)
+            ref_rel = entry.get("reference")
+            if not ref_rel:
+                raise BaTTSError(
+                    f"{vid} has no reference.wav in BaTTSmod (see its entry in "
+                    "voices/speakers.json); pick another voice via tts_list_voices")
+            ref_path = self.root / "voices" / ref_rel
+            if not ref_path.is_file():
+                raise BaTTSError(f"reference audio missing: {ref_path}")
+            style_eff = style or entry.get("style")
+            words = [re.sub(r"[\[\]<>]", "", w).strip()
+                     for w in (style_eff, mood) if w and str(w).strip()]
+            cue = f"[{', '.join(words)}]" if words else None
+            sent = f"{cue} {text}" if cue else text
+            vname = self._voice_name(vid, ref_path)
+            self._ensure_server({vname: ref_path})
+            payload: dict = {"input": sent, "voice": vname, "response_format": "wav",
+                             "seed": seed, "language": "ja"}
+            if self._held_id:
+                payload["model"] = self._held_id
+            req = urllib.request.Request(
+                self.cfg.ba_tts_server_url.rstrip("/") + "/v1/audio/speech",
+                data=json.dumps(payload).encode("utf-8"), method="POST",
+                headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=180) as resp:
+                    audio = resp.read()
+            except urllib.error.HTTPError as e:
+                detail = ""
+                try:
+                    detail = e.read().decode("utf-8", "replace")[:300]
+                except Exception:
+                    pass
+                raise BaTTSError(f"speech.cpp synthesis failed (HTTP {e.code}): {detail}".strip())
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                raise BaTTSError(f"speech.cpp synthesis network error: {e}")
+            if not (len(audio) > 44 and audio[:4] == b"RIFF"):
+                raise BaTTSError("speech.cpp did not answer with a WAVE file")
+            cache_dir = Path(self.cfg.download_dir) / "tts"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            key = hashlib.sha256(json.dumps(
+                [self.cfg.ba_tts_model, self._held_id, vname, sent, seed],
+                ensure_ascii=False).encode("utf-8")).hexdigest()
+            wav_path = cache_dir / f"{key}.wav"
+            wav_path.write_bytes(audio)
+            ffmpeg = shutil.which("ffmpeg")
+            if ffmpeg:
+                mp3_path = cache_dir / f"{key}.mp3"
+                if not mp3_path.exists():
+                    subprocess.run([ffmpeg, "-v", "error", "-y", "-i", str(wav_path),
+                                    "-codec:a", "libmp3lame", "-b:a", "192k", str(mp3_path)],
+                                   check=False, timeout=120)
+                if mp3_path.is_file() and mp3_path.stat().st_size > 0:
+                    return mp3_path
+            return wav_path
+
+
+def parse_steam_account_ref(ref: str) -> tuple[str, str]:
+    """Normalize one configured account to ('steamid', digits) or ('vanity', name).
+
+    Accepts a bare SteamID64, a bare vanity name, or a steamcommunity.com
+    /profiles/<id> / /id/<vanity> URL."""
+    s = str(ref or "").strip()
+    if not s:
+        raise ValueError("empty Steam account ref")
+    m = re.search(r"steamcommunity\.com/(?:profiles|id)/([^/?#]+)", s, re.IGNORECASE)
+    if m:
+        token = m.group(1).strip()
+    elif "://" in s or "/" in s:
+        raise ValueError(f"not a Steam profile URL: {ref!r}")
+    else:
+        token = s.rstrip("/")
+    if token.isdigit():
+        if len(token) != 17:
+            raise ValueError(f"SteamID64 must be 17 digits: {ref!r}")
+        return ("steamid", token)
+    if re.fullmatch(r"[A-Za-z0-9_-]{2,64}", token):
+        return ("vanity", token)
+    raise ValueError(f"invalid Steam account ref: {ref!r}")
+
+
+@dataclass
+class SteamFriendCheckResult:
+    ok: bool
+    problems: list[str] = field(default_factory=list)
+    account_ids: tuple[str, ...] = ()
+    friend_counts: dict[str, int] = field(default_factory=dict)
+    checked_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict:
+        return {
+            "ok": self.ok,
+            "problems": list(self.problems),
+            "account_ids": list(self.account_ids),
+            "friend_counts": dict(self.friend_counts),
+            "checked_at": self.checked_at,
+        }
+
+
+def check_steam_friend_graph_sync(client, refs) -> SteamFriendCheckResult:
+    """Verify every listed Steam profile is public and friends with every
+    other listed account. `client` is a SteamAPI (or a duck-typed stub with
+    api_key / resolve_vanity_url / get_player_summaries / get_friend_ids).
+    Fail-closed: any resolution, visibility, readability, or missing-pair
+    problem makes ok=False with a human-readable problem per issue."""
+    problems: list[str] = []
+    if not (getattr(client, "api_key", "") or "").strip():
+        return SteamFriendCheckResult(
+            ok=False,
+            problems=["STEAM_API_KEY is not set (required when "
+                      "STEAM_FRIEND_CHECK_IDS is configured)"],
+        )
+    labels: dict[str, str] = {}
+    ordered: list[str] = []
+    for ref in refs or ():
+        try:
+            kind, value = parse_steam_account_ref(str(ref))
+        except ValueError as e:
+            problems.append(str(e))
+            continue
+        if kind == "vanity":
+            try:
+                sid = client.resolve_vanity_url(value)
+            except SteamError as e:
+                problems.append(f"could not resolve Steam vanity {ref!r}: {e}")
+                continue
+        else:
+            sid = value
+        if sid not in ordered:
+            ordered.append(sid)
+            labels[sid] = sid
+    if len(ordered) < 2:
+        problems.append("STEAM_FRIEND_CHECK_IDS must list at least 2 distinct "
+                        "Steam accounts to verify everyone-has-everyone")
+        return SteamFriendCheckResult(ok=False, problems=problems,
+                                      account_ids=tuple(ordered))
+    try:
+        players = client.get_player_summaries(ordered)
+    except SteamError as e:
+        problems.append(f"could not read Steam profiles: {e}")
+        return SteamFriendCheckResult(ok=False, problems=problems,
+                                      account_ids=tuple(ordered))
+    for sid in ordered:
+        player = players.get(sid)
+        if not player:
+            problems.append(f"Steam profile not found/readable: {sid}")
+            continue
+        name = str(player.get("personaname") or "").strip()
+        if name:
+            labels[sid] = f"{sid} ({name})"
+        if player.get("communityvisibilitystate") != 3:
+            problems.append(
+                f"profile/friends not public "
+                f"(communityvisibilitystate={player.get('communityvisibilitystate')}): "
+                f"{labels[sid]}")
+    friends_map: dict[str, set[str]] = {}
+    counts: dict[str, int] = {}
+    for sid in ordered:
+        try:
+            fids = client.get_friend_ids(sid)
+        except SteamError as e:
+            problems.append(f"friends list unreadable (private?): {labels[sid]}: {e}")
+            continue
+        friends_map[sid] = fids
+        counts[sid] = len(fids)
+    for a in ordered:
+        fids = friends_map.get(a)
+        if fids is None:
+            continue
+        for b in ordered:
+            if b != a and b not in fids:
+                problems.append(f"{labels[a]} missing {labels[b]} as a friend")
+    return SteamFriendCheckResult(ok=not problems, problems=problems,
+                                  account_ids=tuple(ordered), friend_counts=counts)
 
 
 def chunk_text(text: str, limit: int = TG_TEXT_LIMIT) -> list[str]:
@@ -1142,7 +1846,9 @@ def check_github_update_sync(
 class Broker:
     def __init__(self, config: Config, sender, deliverer=None,
                  answer_callback=None, edit_message=None, typing_sender=None,
-                 file_sender=None, media_downloader=None):
+                 file_sender=None, media_downloader=None, steam_checker=None,
+                 tts_client=None, discord_sender=None, voice_sender=None,
+                 photo_sender=None):
         """sender: async callable(chat_id:int, text:str, reply_markup=None) -> dict.
         deliverer: optional async callable(session_id:str, msg:Inbound) -> bool
         injecting the message into the OpenCode session (see SessionDeliverer).
@@ -1152,7 +1858,9 @@ class Broker:
         file_sender: optional async callable(chat_id, path:Path, caption, parse_mode=None) -> dict
         uploading a local file as a Telegram document.
         media_downloader: optional async callable(ref:MediaRef, key:str) -> MediaRef
-        fetching a Telegram file (by file_id) to a local tmp path on demand."""
+        fetching a Telegram file (by file_id) to a local tmp path on demand.
+        steam_checker: optional sync callable() -> SteamFriendCheckResult|dict
+        running the opt-in Steam friends gate (see _ensure_steam_friends_ok)."""
         self.config = config
         self._send = sender
         self.deliverer = deliverer
@@ -1161,6 +1869,13 @@ class Broker:
         self._typing_sender = typing_sender
         self._file_sender = file_sender
         self._media_downloader = media_downloader
+        self._steam_checker = steam_checker
+        self._tts_client = tts_client
+        self._discord_sender = discord_sender or discord_send_file_sync
+        self._voice_sender = voice_sender
+        self._photo_sender = photo_sender
+        self._steam_check_cache: tuple[float, dict] | None = None  # (ts, last result dict)
+        self._steam_check_lock = asyncio.Lock()
         self.session_id: str | None = None   # last OpenCode sessionID seen via _meta
         # Delivery target determination: pinned ID (env TELEGRAM_DELIVERY_
         # SESSION_ID, or the /sessions widget button) wins; otherwise the
@@ -1188,6 +1903,9 @@ class Broker:
         # ONLY between a Telegram input landing in that chat and the
         # agent's outbound answer there (see _start_typing/_typing_tick).
         self._typing_active: dict[int, dict] = {}
+        # chat_id -> (message_id, ts) of the latest accepted inbound, for
+        # auto-threading replies (sendVoice/sendMessage reply_parameters).
+        self._last_inbound: dict[int, tuple[int, float]] = {}
 
     def attach_session(self, session_id: str | None) -> None:
         if session_id:
@@ -1250,7 +1968,8 @@ class Broker:
         return f"<b>{_esc_html(plain)}</b>\n \n"
 
     async def _send_agent_text(self, chat_id: int, text: str,
-                               from_session: str | None) -> list[int]:
+                               from_session: str | None,
+                               reply_to_message_id: int | None = None) -> list[int]:
         """Send agent text as formatted HTML with the bold session prefix.
         Long texts are chunked on the *plain* text first (HTML tags then
         can never be split across messages) and formatted per chunk; the
@@ -1261,9 +1980,15 @@ class Broker:
         prefix_plain = self._session_prefix(from_session, chat_id)
         sent_ids: list[int] = []
 
+        threaded = {"done": False}
+
         async def _one(html_text: str, plain_text: str) -> None:
+            kw = {}
+            if reply_to_message_id is not None and not threaded["done"]:
+                kw["reply_to_message_id"] = reply_to_message_id
+                threaded["done"] = True
             try:
-                res = await self._send(chat_id, html_text, parse_mode="HTML")
+                res = await self._send(chat_id, html_text, parse_mode="HTML", **kw)
             except TypeError:
                 res = await self._send(chat_id, plain_text)
             except Exception as e:
@@ -1301,6 +2026,16 @@ class Broker:
         called a telegram tool is never known/attached and so can
         never be the implicit target — pin it via the /sessions widget or env."""
         return self.pinned_delivery_id or self.session_id
+
+    def _reply_target(self, chat_id: int, explicit: int | None = None) -> int | None:
+        """Message id to thread this send as a reply to: the explicit one, else
+        the latest accepted inbound in this chat (within the context TTL)."""
+        if explicit is not None:
+            return int(explicit)
+        last = self._last_inbound.get(chat_id)
+        if last and time.time() - last[1] <= CHAT_CONTEXT_TTL_SEC:
+            return last[0]
+        return None
 
     def _note_chat_context(self, session_id: str | None, msg) -> None:
         """Remember which chat a session last heard from (Inbound or
@@ -1553,17 +2288,83 @@ class Broker:
             return cid, "group"
         raise BrokerError(f"chat id {cid} is not the configured DM or group chat")
 
+    async def _ensure_steam_friends_ok(self) -> dict:
+        """Opt-in Steam pre-send gate. Disabled (default) when
+        STEAM_FRIEND_CHECK_IDS is empty. When enabled, runs the checker at
+        most once per steam_friend_check_ttl_sec and BLOCKS the send
+        (BrokerError with the full problem list) unless every listed Steam
+        profile is public and friends with every other listed account."""
+        if not self.config.steam_friend_check_ids:
+            return {"enabled": False, "ok": True}
+        ttl = max(0.0, float(self.config.steam_friend_check_ttl_sec or 0.0))
+        async with self._steam_check_lock:
+            now = time.time()
+            if ttl > 0 and self._steam_check_cache is not None:
+                ts, cached = self._steam_check_cache
+                if now - ts < ttl:
+                    result = dict(cached)
+                    result["cached"] = True
+                    if not result.get("ok"):
+                        problems = list(result.get("problems") or [])
+                        raise BrokerError(
+                            "steam friend pre-send check failed (send blocked): "
+                            + "; ".join(problems[:20]))
+                    return {**result, "enabled": True}
+            if self._steam_checker is None:
+                raise BrokerError(
+                    "steam friend pre-send check is enabled "
+                    "(STEAM_FRIEND_CHECK_IDS set) but no Steam checker is wired "
+                    "in this process; send blocked")
+            loop = asyncio.get_running_loop()
+            try:
+                raw = await loop.run_in_executor(None, self._steam_checker)
+            except Exception as e:
+                result = {"ok": False,
+                          "problems": [f"steam friend check errored: {e}"],
+                          "account_ids": [], "friend_counts": {}, "checked_at": now}
+                self._steam_check_cache = (now, result)
+                raise BrokerError(
+                    "steam friend pre-send check failed (send blocked): "
+                    + str(result["problems"][0]))
+            if isinstance(raw, SteamFriendCheckResult):
+                result = raw.to_dict()
+            elif isinstance(raw, dict):
+                result = dict(raw)
+                result.setdefault("problems", [])
+                result.setdefault("account_ids", [])
+                result.setdefault("friend_counts", {})
+                result.setdefault("checked_at", now)
+            else:
+                raise BrokerError(
+                    f"steam friend checker returned unexpected {type(raw).__name__}; "
+                    "send blocked")
+            self._steam_check_cache = (now, result)
+            if not result.get("ok"):
+                problems = list(result.get("problems") or ["unknown problem"])
+                extra = f" (+{len(problems) - 20} more)" if len(problems) > 20 else ""
+                raise BrokerError(
+                    "steam friend pre-send check failed (send blocked): "
+                    + "; ".join(problems[:20]) + extra)
+            return {**result, "enabled": True, "cached": False}
+
     async def send_message(self, text: str, target: str | None = None,
-                           from_session: str | None = None) -> dict:
+                           from_session: str | None = None,
+                           reply_to_message_id: int | None = None) -> dict:
+        await self._ensure_steam_friends_ok()
         sid = from_session or self.session_id
         chat_id, kind = self.resolve_target(target, sid)
-        sent_ids = await self._send_agent_text(chat_id, text, sid)
+        sent_ids = await self._send_agent_text(
+            chat_id, text, sid,
+            reply_to_message_id=self._reply_target(chat_id, reply_to_message_id))
         return {"chat_id": chat_id, "target": kind, "message_ids": sent_ids,
-                "parts": len(sent_ids) or 1, "from_session": sid}
+                "parts": len(sent_ids) or 1, "from_session": sid,
+                "steam_friend_check": ("passed" if self.config.steam_friend_check_ids
+                                       else "disabled")}
 
     async def send_file(self, path: str | Path, target: str | None = None,
                         caption: str | None = None,
-                        from_session: str | None = None) -> dict:
+                        from_session: str | None = None,
+                        reply_to_message_id: int | None = None) -> dict:
         """Send a local file as a Telegram document (auto-target like
         send_message). Telegram Bot API local-upload limit is 50MB."""
         if self._file_sender is None:
@@ -1577,6 +2378,7 @@ class Broker:
         size = p.stat().st_size
         if size > 50 * 1024 * 1024:
             raise BrokerError(f"file too large for Telegram sendDocument ({size} bytes > 50MB): {p}")
+        await self._ensure_steam_friends_ok()
         sid = from_session or self.session_id
         chat_id, kind = self.resolve_target(target, sid)
         prefix_html = self._prefix_html(sid, chat_id)
@@ -1586,8 +2388,14 @@ class Broker:
             full_caption = prefix_html + markdown_to_html(caption[:900])
         else:
             full_caption = prefix_html
-        res = await self._file_sender(chat_id, p, full_caption[:1024] or None,
-                                      parse_mode="HTML")
+        reply_to = self._reply_target(chat_id, reply_to_message_id)
+        file_kw = {"reply_to_message_id": reply_to} if reply_to is not None else {}
+        try:
+            res = await self._file_sender(chat_id, p, full_caption[:1024] or None,
+                                          parse_mode="HTML", **file_kw)
+        except TypeError:
+            res = await self._file_sender(chat_id, p, full_caption[:1024] or None,
+                                          parse_mode="HTML")
         mid = res.get("message_id") if isinstance(res, dict) else None
         if mid is not None:
             self._record_sent(mid, sid)
@@ -1595,7 +2403,176 @@ class Broker:
         return {"chat_id": chat_id, "target": kind,
                 "message_ids": [mid] if mid is not None else [],
                 "path": str(p), "file_name": p.name, "size": size,
-                "from_session": sid}
+                "from_session": sid,
+                "steam_friend_check": ("passed" if self.config.steam_friend_check_ids
+                                       else "disabled")}
+
+    async def send_photo(self, path: str | Path, target: str | None = None,
+                         caption: str | None = None,
+                         from_session: str | None = None,
+                         reply_to_message_id: int | None = None) -> dict:
+        """Send a local image as a Telegram photo (inline image, not a
+        document attachment; auto-target like send_message). Telegram Bot
+        API photo-upload limit is 10MB."""
+        if self._photo_sender is None:
+            raise BrokerError(
+                "photo sending is not wired in this process "
+                "(only the owner daemon can send photos)"
+            )
+        p = Path(path).expanduser()
+        if not p.is_file():
+            raise BrokerError(f"file not found: {path}")
+        size = p.stat().st_size
+        if size > 10 * 1024 * 1024:
+            raise BrokerError(f"file too large for Telegram sendPhoto ({size} bytes > 10MB): {p}")
+        await self._ensure_steam_friends_ok()
+        sid = from_session or self.session_id
+        chat_id, kind = self.resolve_target(target, sid)
+        prefix_html = self._prefix_html(sid, chat_id)
+        if caption:
+            full_caption = prefix_html + markdown_to_html(caption[:900])
+        else:
+            full_caption = prefix_html
+        reply_to = self._reply_target(chat_id, reply_to_message_id)
+        photo_kw = {"reply_to_message_id": reply_to} if reply_to is not None else {}
+        try:
+            res = await self._photo_sender(chat_id, p, full_caption[:1024] or None,
+                                           parse_mode="HTML", **photo_kw)
+        except TypeError:
+            res = await self._photo_sender(chat_id, p, full_caption[:1024] or None,
+                                           parse_mode="HTML")
+        mid = res.get("message_id") if isinstance(res, dict) else None
+        if mid is not None:
+            self._record_sent(mid, sid)
+            self._stop_typing(chat_id)
+        return {"chat_id": chat_id, "target": kind, "kind": "photo",
+                "message_ids": [mid] if mid is not None else [],
+                "path": str(p), "file_name": p.name, "size": size,
+                "from_session": sid,
+                "steam_friend_check": ("passed" if self.config.steam_friend_check_ids
+                                       else "disabled")}
+
+    async def send_voice_message(self, path: str | Path, target: str | None = None,
+                                 caption: str | None = None,
+                                 from_session: str | None = None,
+                                 reply_to_message_id: int | None = None) -> dict:
+        """Send a local audio file as a Telegram voice message (sendVoice,
+        auto-target like send_message). Converts to ogg/opus via ffmpeg when
+        available (Telegram's native voice format); falls back to the
+        original file (e.g. mp3) if conversion fails."""
+        if self._voice_sender is None:
+            raise BrokerError(
+                "voice sending is not wired in this process "
+                "(only the owner daemon can send voice messages)"
+            )
+        p = Path(path).expanduser()
+        if not p.is_file():
+            raise BrokerError(f"file not found: {path}")
+        if p.stat().st_size > 50 * 1024 * 1024:
+            raise BrokerError(f"file too large for Telegram sendVoice ({p.stat().st_size} bytes > 50MB): {p}")
+        await self._ensure_steam_friends_ok()
+        sid = from_session or self.session_id
+        chat_id, kind = self.resolve_target(target, sid)
+        loop = asyncio.get_running_loop()
+        voice_path = await loop.run_in_executor(None, _to_voice_ogg_sync, p)
+        prefix_html = self._prefix_html(sid, chat_id)
+        if caption:
+            full_caption = prefix_html + markdown_to_html(caption[:900])
+        else:
+            full_caption = prefix_html
+        reply_to = self._reply_target(chat_id, reply_to_message_id)
+        voice_kw = {"reply_to_message_id": reply_to} if reply_to is not None else {}
+        try:
+            res = await self._voice_sender(chat_id, voice_path, full_caption[:1024] or None,
+                                           parse_mode="HTML", **voice_kw)
+        except TypeError:
+            res = await self._voice_sender(chat_id, voice_path, full_caption[:1024] or None,
+                                           parse_mode="HTML")
+        mid = res.get("message_id") if isinstance(res, dict) else None
+        if mid is not None:
+            self._record_sent(mid, sid)
+            self._stop_typing(chat_id)
+        return {"chat_id": chat_id, "target": kind,
+                "message_ids": [mid] if mid is not None else [],
+                "path": str(voice_path), "file_name": voice_path.name,
+                "from_session": sid,
+                "steam_friend_check": ("passed" if self.config.steam_friend_check_ids
+                                       else "disabled")}
+
+    # -- BaTTSmod TTS (Irodori character voices) ---------------------------
+    def _require_tts_client(self):
+        if self._tts_client is None or not self._tts_client.enabled():
+            raise BrokerError(
+                "BaTTSmod TTS is not available: set BA_TTS_DIR to a BaTTSmod "
+                "checkout with voices/speakers.json (see .env.example)")
+        return self._tts_client
+
+    async def tts_list_voices(self, query: str | None = None) -> dict:
+        client = self._require_tts_client()
+        loop = asyncio.get_running_loop()
+        try:
+            voices = await loop.run_in_executor(None, lambda: client.list_voices(query))
+        except BaTTSError as e:
+            raise BrokerError(str(e))
+        return {"voices": voices, "count": len(voices)}
+
+    async def tts_speak(self, character: str, text: str, mood: str | None = None,
+                        style: str | None = None, target: str = "file",
+                        chat_target: str | None = None, caption: str | None = None,
+                        seed: int = 1, from_session: str | None = None,
+                        reply_to_message_id: int | None = None) -> dict:
+        """Synthesize one Japanese line in a character's voice (BaTTSmod).
+
+        `text` must be Japanese translated in the character's voice style —
+        the calling LLM does that translation before this call (see the tool
+        description). target: "file" (return local mp3 path),
+        "telegram" (send_file to Telegram), "discord" (webhook post)."""
+        client = self._require_tts_client()
+        loop = asyncio.get_running_loop()
+        try:
+            vid, entry = await loop.run_in_executor(
+                None, lambda: client.resolve_character(character))
+        except BaTTSError as e:
+            raise BrokerError(str(e))
+        try:
+            path = await loop.run_in_executor(
+                None, lambda: client.speak_sync(vid, text, style=style, mood=mood,
+                                                 seed=int(seed or 1)))
+        except BaTTSError as e:
+            raise BrokerError(str(e))
+        result = {"path": str(path), "character": vid, "text": text,
+                  "file_name": Path(path).name}
+        if target == "file":
+            return result
+        if target == "telegram":
+            sent = await self.send_voice_message(path, target=chat_target,
+                                                 caption=caption or text,
+                                                 from_session=from_session,
+                                                 reply_to_message_id=reply_to_message_id)
+            return {**result, **sent}
+        if target == "discord":
+            webhook = (self.config.discord_webhook_url or "").strip()
+            if not webhook:
+                raise BrokerError(
+                    "DISCORD_WEBHOOK_URL is not set (.env next to server.py); "
+                    "create a webhook in your Discord server settings and put "
+                    "its URL there — never paste it in chat.")
+            try:
+                res = await loop.run_in_executor(
+                    None, lambda: self._discord_sender(webhook, path, caption or text))
+            except BaTTSError as e:
+                raise BrokerError(str(e))
+            return {**result, "discord": res}
+        raise BrokerError(f"unknown tts_speak target {target!r} (file|telegram|discord)")
+
+    async def send_aoba_discord_message(self, text: str | None = None,
+                                        caption: str | None = None,
+                                        from_session: str | None = None) -> dict:
+        """Send Aoba Utsumi's Discord-invite voice line to Discord."""
+        return await self.tts_speak(
+            character="aoba-utsumi",
+            text=text or DEFAULT_AOBA_DISCORD_JP,
+            target="discord", caption=caption, from_session=from_session)
 
     async def download_media(self, file_id: str, kind: str = "document",
                              file_name: str | None = None,
@@ -1640,6 +2617,7 @@ class Broker:
     async def ask_user(self, question: str, target: str | None = None,
                        timeout_sec: float | None = None,
                        from_session: str | None = None) -> dict:
+        await self._ensure_steam_friends_ok()
         sid_early = from_session or self.session_id
         chat_id, kind = self.resolve_target(target, sid_early)
         if self.pending is not None:
@@ -1704,9 +2682,11 @@ class Broker:
         """Route one accepted inbound message. Returns routing tag."""
         cfg = self.config
         if msg.user_id != cfg.allowed_user_id and not (
-            msg.chat_type != "private" and msg.user_id in cfg.group_allowed_user_ids
+            msg.chat_type != "private" and msg.user_id in cfg.current_group_allowed_user_ids()
         ):
             return "ignored-wrong-user"
+        if msg.message_id is not None:
+            self._last_inbound[msg.chat_id] = (int(msg.message_id), time.time())
         stripped = msg.text.strip()
         first = stripped.split()[0].lower() if stripped else ""
         command = first[1:].split("@")[0] if first.startswith("/") else None
@@ -1939,7 +2919,7 @@ class Broker:
             "allowed_user_id": cfg.allowed_user_id,
             "dm_chat_id": cfg.dm_chat_id,
             "allowed_group_chat_id": cfg.allowed_chat_id,
-            "group_allowed_user_ids": list(cfg.group_allowed_user_ids),
+            "group_allowed_user_ids": list(cfg.current_group_allowed_user_ids()),
             "default_target": "auto (calling session's most recent inbound chat, else dm)",
             "pending_ask": (
                 {
@@ -1955,8 +2935,24 @@ class Broker:
             "ask_timeout_sec": cfg.ask_timeout_sec or "none (wait forever)",
             "deliver_to_session": cfg.deliver_to_session and self.deliverer is not None,
             "typing_indicator": cfg.typing_enabled and self._typing_sender is not None,
+            "steam_friend_check": {
+                "enabled": bool(cfg.steam_friend_check_ids),
+                "accounts": list(cfg.steam_friend_check_ids),
+                "ttl_sec": cfg.steam_friend_check_ttl_sec,
+                "last_result": (self._steam_check_cache[1]
+                                if self._steam_check_cache is not None else None),
+            },
             "file_sending": self._file_sender is not None,
+            "photo_sending": self._photo_sender is not None,
             "media_downloading": self._media_downloader is not None,
+            "tts": {
+                "enabled": bool(self._tts_client is not None
+                                and self._tts_client.enabled()),
+                "dir": str(cfg.ba_tts_dir),
+                "server_url": cfg.ba_tts_server_url,
+                "model": cfg.ba_tts_model,
+                "discord_webhook_configured": bool(cfg.discord_webhook_url),
+            },
             "update_repo": cfg.github_repo,
             "update_branch": cfg.github_branch,
             "typing_interval_sec": cfg.typing_interval_sec,
@@ -2119,7 +3115,7 @@ def update_to_inbound(update: dict, cfg: Config, bot_id: int | None,
     if sender.get("is_bot"):
         return None
     is_main_user = user_id == cfg.allowed_user_id
-    is_group_user = user_id in cfg.group_allowed_user_ids
+    is_group_user = user_id in cfg.current_group_allowed_user_ids()
     if chat_type == "private":
         # group-only extra users are NOT allowed in DM (pp), only the main user
         if not is_main_user:
@@ -2174,7 +3170,7 @@ def parse_callback_query(update: dict, cfg: Config) -> CallbackQuery | None:
         if user_id != cfg.allowed_user_id or chat_id != cfg.dm_chat_id:
             return None
     elif chat_type in {"group", "supergroup"}:
-        if user_id != cfg.allowed_user_id and user_id not in cfg.group_allowed_user_ids:
+        if user_id != cfg.allowed_user_id and user_id not in cfg.current_group_allowed_user_ids():
             log(f"ignored callback from user {user_id} (not an allowed group user)")
             return None
         if cfg.allowed_chat_id is None or chat_id != cfg.allowed_chat_id:
@@ -2439,6 +3435,8 @@ TOOLS = [
                 "text": {"type": "string"},
                 "target": {"type": "string", "enum": ["auto", "dm", "group"], "default": "auto",
                            "description": "auto (default): this session's most recent inbound chat, else DM."},
+                "reply_to_message_id": {"type": "integer",
+                                        "description": "Thread as a reply to this message id (default: latest inbound in the target chat)."},
             },
             "required": ["text"],
         },
@@ -2458,6 +3456,30 @@ TOOLS = [
                 "target": {"type": "string", "enum": ["auto", "dm", "group"], "default": "auto",
                            "description": "auto (default): this session's most recent inbound chat, else DM."},
                 "caption": {"type": "string", "description": "Optional caption (max 1024 chars); @mentions work for tagging users."},
+                "reply_to_message_id": {"type": "integer",
+                                        "description": "Thread as a reply to this message id (default: latest inbound in the target chat)."},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "send_photo",
+        "description": (
+            "Send a local image file to the user on Telegram as an inline "
+            "photo (not a document attachment; auto-target like "
+            "send_message: this session's most recent inbound chat, else "
+            "DM). For JPEG/PNG/GIF/WebP images. Max 10MB (Telegram Bot API "
+            "photo-upload limit)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Absolute or relative local image file path to upload."},
+                "target": {"type": "string", "enum": ["auto", "dm", "group"], "default": "auto",
+                           "description": "auto (default): this session's most recent inbound chat, else DM."},
+                "caption": {"type": "string", "description": "Optional caption (max 1024 chars); @mentions work for tagging users."},
+                "reply_to_message_id": {"type": "integer",
+                                        "description": "Thread as a reply to this message id (default: latest inbound in the target chat)."},
             },
             "required": ["path"],
         },
@@ -2531,6 +3553,72 @@ TOOLS = [
         "description": "Report bridge state: configured chats, pending question, inbox depth.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "tts_list_voices",
+        "description": (
+            "List BaTTSmod Irodori-TTS character voices (id, style, has_reference). "
+            "Use a voice's style to translate lines into Japanese in her voice "
+            "before tts_speak."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional substring filter on voice id."},
+            },
+        },
+    },
+    {
+        "name": "tts_speak",
+        "description": (
+            "Synthesize a character voice line with BaTTSmod Irodori-TTS and "
+            "optionally deliver it. IMPORTANT: this tool ONLY accepts Japanese "
+            "text already translated into the character's voice style — YOU "
+            "(the calling LLM) must translate the line into Japanese in her "
+            "style FIRST (use tts_list_voices for the style), even when the "
+            "user's message is in English, then pass the Japanese text here. "
+            "target='file' returns the local mp3 path; target='telegram' sends "
+            "it as a Telegram voice message (chat_target auto|dm|group); target='discord' posts "
+            "it to the configured Discord webhook (DISCORD_WEBHOOK_URL). "
+            "Optional style/mood override the bracket tag; seed rerolls a take."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "character": {"type": "string",
+                              "description": "Voice id (e.g. aoba-utsumi), English name, or Korean token. See tts_list_voices."},
+                "text": {"type": "string",
+                         "description": "Japanese line, already translated into the character's style by you."},
+                "mood": {"type": "string", "description": "Optional mood word(s) appended to the style tag, e.g. shy."},
+                "style": {"type": "string", "description": "Optional style-tag override (defaults to the voice's style)."},
+                "seed": {"type": "integer", "default": 1, "description": "Sampling seed; change to reroll a bad take."},
+                "target": {"type": "string", "enum": ["file", "telegram", "discord"], "default": "file"},
+                "chat_target": {"type": "string", "enum": ["auto", "dm", "group"], "default": "auto",
+                                "description": "Telegram target when target='telegram'."},
+                "caption": {"type": "string", "description": "Optional caption/message text for telegram/discord delivery."},
+                "reply_to_message_id": {"type": "integer",
+                                        "description": "Telegram only: thread the voice message as a reply to this message id (default: latest inbound in the target chat)."},
+            },
+            "required": ["character", "text"],
+        },
+    },
+    {
+        "name": "send_aoba_discord_message",
+        "description": (
+            "Synthesize Aoba Utsumi's Discord-invite line (default Japanese text "
+            "in her timid style; pass text= your own Japanese translation in her "
+            "style if you want different wording) and post the voice message to "
+            "the configured Discord webhook (DISCORD_WEBHOOK_URL). text must be "
+            "Japanese in Aoba's style — translate first if needed."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string",
+                         "description": "Optional Japanese line in Aoba's style (default: the standard Discord invite line)."},
+                "caption": {"type": "string", "description": "Optional Discord message content accompanying the audio."},
+            },
+        },
+    },
 ]
 
 
@@ -2553,6 +3641,7 @@ async def dispatch_tool(broker: Broker, name: str, args: dict, session_id: str |
             text=str(args.get("text", "")),
             target=args.get("target") or None,
             from_session=session_id,
+            reply_to_message_id=args.get("reply_to_message_id"),
         )
     if name == "send_file":
         await b._refresh_api_sessions()
@@ -2561,6 +3650,16 @@ async def dispatch_tool(broker: Broker, name: str, args: dict, session_id: str |
             target=args.get("target") or None,
             caption=args.get("caption"),
             from_session=session_id,
+            reply_to_message_id=args.get("reply_to_message_id"),
+        )
+    if name == "send_photo":
+        await b._refresh_api_sessions()
+        return await b.send_photo(
+            path=str(args.get("path", "")),
+            target=args.get("target") or None,
+            caption=args.get("caption"),
+            from_session=session_id,
+            reply_to_message_id=args.get("reply_to_message_id"),
         )
     if name == "download_media":
         return await b.download_media(
@@ -2584,6 +3683,27 @@ async def dispatch_tool(broker: Broker, name: str, args: dict, session_id: str |
     if name == "status":
         await b._refresh_api_sessions()
         return b.status_dict()
+    if name == "tts_list_voices":
+        return await b.tts_list_voices(query=args.get("query"))
+    if name == "tts_speak":
+        return await b.tts_speak(
+            character=str(args.get("character", "")),
+            text=str(args.get("text", "")),
+            mood=args.get("mood"),
+            style=args.get("style"),
+            target=str(args.get("target") or "file"),
+            chat_target=args.get("chat_target") or None,
+            caption=args.get("caption"),
+            seed=int(args.get("seed") or 1),
+            from_session=session_id,
+            reply_to_message_id=args.get("reply_to_message_id"),
+        )
+    if name == "send_aoba_discord_message":
+        return await b.send_aoba_discord_message(
+            text=args.get("text"),
+            caption=args.get("caption"),
+            from_session=session_id,
+        )
     raise BrokerError(f"unknown tool {name!r}")
 
 
@@ -2890,6 +4010,7 @@ def mode_check(cfg: Config) -> int:
     print(f"dm_chat_id:      {cfg.dm_chat_id} (default target)")
     print(f"allowed_group:   {cfg.allowed_chat_id}")
     print(f"ask_timeout_sec: {cfg.ask_timeout_sec or 'none (wait forever)'}")
+    print(f"steam_friend_check: {'enabled (' + str(len(cfg.steam_friend_check_ids)) + ' accounts)' if cfg.steam_friend_check_ids else 'disabled'}")
     print(f"state_file:      {cfg.state_file}")
     print(f"lock_file:       {cfg.lock_file}")
     print(f"daemon_socket:   {cfg.daemon_socket}")
@@ -2988,9 +4109,11 @@ async def serve(cfg: Config) -> int:
         loop = asyncio.get_running_loop()
 
         async def sender(chat_id: int, text: str, reply_markup: dict | None = None,
-                         parse_mode: str | None = None) -> dict:
+                         parse_mode: str | None = None,
+                         reply_to_message_id: int | None = None) -> dict:
             return await loop.run_in_executor(
-                None, lambda: api.send_message(chat_id, text, reply_markup, parse_mode)
+                None, lambda: api.send_message(chat_id, text, reply_markup, parse_mode,
+                                               reply_to_message_id=reply_to_message_id)
             )
 
         async def answer_callback(callback_id: str, text: str) -> dict:
@@ -3003,9 +4126,19 @@ async def serve(cfg: Config) -> int:
             return await loop.run_in_executor(None, api.send_chat_action, chat_id, "typing")
 
         async def file_sender(chat_id: int, path: Path, caption: str | None,
-                              parse_mode: str | None = None) -> dict:
+                              parse_mode: str | None = None,
+                              reply_to_message_id: int | None = None) -> dict:
             return await loop.run_in_executor(
-                None, lambda: api.send_document(chat_id, path, caption, parse_mode)
+                None, lambda: api.send_document(chat_id, path, caption, parse_mode,
+                                                reply_to_message_id=reply_to_message_id)
+            )
+
+        async def photo_sender(chat_id: int, path: Path, caption: str | None,
+                               parse_mode: str | None = None,
+                               reply_to_message_id: int | None = None) -> dict:
+            return await loop.run_in_executor(
+                None, lambda: api.send_photo(chat_id, path, caption, parse_mode,
+                                             reply_to_message_id=reply_to_message_id)
             )
 
         async def media_downloader(ref: MediaRef, key: str) -> MediaRef:
@@ -3015,7 +4148,23 @@ async def serve(cfg: Config) -> int:
             return ref
 
         deliverer = SessionDeliverer(cfg.opencode_cli, cfg.opencode_service_file or None) if cfg.deliver_to_session else None
-        broker = Broker(cfg, sender, deliverer, answer_callback, edit_message, typing_sender, file_sender, media_downloader)
+        steam_checker = None
+        if cfg.steam_friend_check_ids:
+            steam_api = SteamAPI(cfg.steam_api_key, cfg.steam_api_base)
+
+            def steam_checker():
+                return check_steam_friend_graph_sync(
+                    steam_api, cfg.steam_friend_check_ids)
+
+        async def voice_sender(chat_id: int, path: Path, caption: str | None,
+                               parse_mode: str | None = None,
+                               reply_to_message_id: int | None = None) -> dict:
+            return await loop.run_in_executor(
+                None, lambda: api.send_voice(chat_id, path, caption, parse_mode,
+                                             reply_to_message_id=reply_to_message_id)
+            )
+
+        broker = Broker(cfg, sender, deliverer, answer_callback, edit_message, typing_sender, file_sender, media_downloader, steam_checker=steam_checker, tts_client=BaTTSClient(cfg), voice_sender=voice_sender, photo_sender=photo_sender)
         poller = Poller(cfg, api, broker)
         if poller._first_run:
             await poller.drain_backlog()
@@ -3093,6 +4242,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--discover-seconds", type=int, default=60)
     args = parser.parse_args(argv)
 
+    real_group_env = os.environ.get("TELEGRAM_GROUP_ALLOWED_USER_IDS")
     loaded = load_dotenv_files(args.env_file)
     if loaded:
         log("loaded env from:", ", ".join(str(p) for p in loaded))
@@ -3101,6 +4251,9 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as e:
         print(f"config error: {e}", file=sys.stderr)
         return 2
+    # A .env-backed allowlist is re-read on each use, so adding a group user
+    # takes effect without restarting/reloading the MCP server.
+    cfg.group_allowlist_live = bool(loaded) and real_group_env is None
     if args.check:
         return mode_check(cfg)
     if args.discover:

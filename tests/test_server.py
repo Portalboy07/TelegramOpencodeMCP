@@ -104,6 +104,27 @@ class TestDotenvAndChunking(unittest.TestCase):
         self.assertEqual(out, "see [docs](https://d.co)")
         self.assertEqual(srv.entities_to_markdown("plain", []), "plain")
 
+    def test_live_group_allowlist_reload(self):
+        cfg = make_cfg(group_allowed_user_ids=(222,), group_allowlist_live=True)
+        old_env, old_cwd = srv._REAL_GROUP_ALLOW_ENV, os.getcwd()
+        try:
+            srv._REAL_GROUP_ALLOW_ENV = None
+            with tempfile.TemporaryDirectory() as d:
+                env_file = Path(d) / ".env"
+                env_file.write_text("TELEGRAM_GROUP_ALLOWED_USER_IDS=333, 444\n", encoding="utf-8")
+                os.chdir(d)
+                self.assertEqual(cfg.current_group_allowed_user_ids(), (333, 444))
+                env_file.write_text("TELEGRAM_GROUP_ALLOWED_USER_IDS=333,444,555\n", encoding="utf-8")
+                self.assertEqual(cfg.current_group_allowed_user_ids(), (333, 444, 555))
+            # a real environment variable keeps priority over the file
+            srv._REAL_GROUP_ALLOW_ENV = "999"
+            self.assertEqual(cfg.current_group_allowed_user_ids(), (999,))
+            # non-live configs keep their startup value
+            self.assertEqual(make_cfg(group_allowed_user_ids=(222,)).current_group_allowed_user_ids(), (222,))
+        finally:
+            os.chdir(old_cwd)
+            srv._REAL_GROUP_ALLOW_ENV = old_env
+
     def test_author_identity_in_injected_text(self):
         cfg = make_cfg(group_allowed_user_ids=(222,))
         owner_upd = make_update("hello", user_id=USER)
@@ -300,6 +321,280 @@ class TestTargets(unittest.TestCase):
         b = srv.Broker(make_cfg(allowed_chat_id=None), Recorder())
         with self.assertRaises(srv.BrokerError):
             b.resolve_target("group")
+
+
+STEAM_A = "76561198000000001"
+STEAM_B = "76561198000000002"
+STEAM_C = "76561198000000003"
+
+
+class FakeSteam:
+    def __init__(self, summaries=None, friends=None, vanity=None,
+                 fail_friends_for=(), api_key="test-key"):
+        self.api_key = api_key
+        self._summaries = summaries or {}
+        self._friends = friends or {}
+        self._vanity = vanity or {}
+        self._fail = set(fail_friends_for)
+
+    def resolve_vanity_url(self, vanity):
+        if vanity in self._vanity:
+            return self._vanity[vanity]
+        raise srv.SteamError(f"Steam vanity {vanity!r} did not resolve to a profile")
+
+    def get_player_summaries(self, steamids):
+        return {i: self._summaries[i] for i in steamids if i in self._summaries}
+
+    def get_friend_ids(self, steamid):
+        if steamid in self._fail:
+            raise srv.SteamError("Steam ISteamUser/GetFriendList/v0001/ failed: HTTP 401")
+        return set(self._friends.get(steamid, ()))
+
+
+def _steam_public(*ids):
+    return {i: {"steamid": i, "communityvisibilitystate": 3,
+                "personaname": f"P{i[-2:]}"} for i in ids}
+
+
+class TestSteamFriendGate(unittest.IsolatedAsyncioTestCase):
+    # -- ref parsing -----------------------------------------------------
+    def test_parse_steam_account_ref(self):
+        self.assertEqual(srv.parse_steam_account_ref(STEAM_A), ("steamid", STEAM_A))
+        self.assertEqual(
+            srv.parse_steam_account_ref(f"https://steamcommunity.com/profiles/{STEAM_A}"),
+            ("steamid", STEAM_A))
+        self.assertEqual(
+            srv.parse_steam_account_ref("https://steamcommunity.com/id/bob/"),
+            ("vanity", "bob"))
+        self.assertEqual(srv.parse_steam_account_ref("bob"), ("vanity", "bob"))
+        for bad in ["", "123", "https://steamcommunity.com/groups/x", "no spaces!!"]:
+            with self.assertRaises(ValueError):
+                srv.parse_steam_account_ref(bad)
+
+    # -- graph checker -----------------------------------------------------
+    def test_checker_ok_complete_graph_with_vanity(self):
+        fake = FakeSteam(
+            summaries=_steam_public(STEAM_A, STEAM_B, STEAM_C),
+            friends={STEAM_A: {STEAM_B, STEAM_C, "76561198000000999"},
+                     STEAM_B: {STEAM_A, STEAM_C},
+                     STEAM_C: {STEAM_A, STEAM_B}},
+            vanity={"bob": STEAM_B})
+        res = srv.check_steam_friend_graph_sync(
+            fake, [STEAM_A, "https://steamcommunity.com/id/bob", STEAM_C])
+        self.assertTrue(res.ok)
+        self.assertEqual(res.problems, [])
+        self.assertEqual(res.account_ids, (STEAM_A, STEAM_B, STEAM_C))
+
+    def test_checker_private_profile_fails(self):
+        summaries = _steam_public(STEAM_A, STEAM_B)
+        summaries[STEAM_B] = {"steamid": STEAM_B, "communityvisibilitystate": 1,
+                              "personaname": "Bob"}
+        fake = FakeSteam(summaries=summaries,
+                         friends={STEAM_A: {STEAM_B}, STEAM_B: {STEAM_A}})
+        res = srv.check_steam_friend_graph_sync(fake, [STEAM_A, STEAM_B])
+        self.assertFalse(res.ok)
+        self.assertTrue(any("not public" in p and STEAM_B in p for p in res.problems))
+
+    def test_checker_missing_pair_fails(self):
+        fake = FakeSteam(
+            summaries=_steam_public(STEAM_A, STEAM_B, STEAM_C),
+            friends={STEAM_A: {STEAM_B},           # A missing C
+                     STEAM_B: {STEAM_A, STEAM_C},
+                     STEAM_C: {STEAM_A, STEAM_B}})
+        res = srv.check_steam_friend_graph_sync(fake, [STEAM_A, STEAM_B, STEAM_C])
+        self.assertFalse(res.ok)
+        self.assertTrue(any("missing" in p and STEAM_A in p and STEAM_C in p
+                            for p in res.problems))
+
+    def test_checker_unreadable_friend_list_fails(self):
+        fake = FakeSteam(summaries=_steam_public(STEAM_A, STEAM_B),
+                         friends={STEAM_A: {STEAM_B}},
+                         fail_friends_for={STEAM_B})
+        res = srv.check_steam_friend_graph_sync(fake, [STEAM_A, STEAM_B])
+        self.assertFalse(res.ok)
+        self.assertTrue(any("friends list unreadable" in p and STEAM_B in p
+                            for p in res.problems))
+
+    def test_checker_requires_api_key_and_two_accounts(self):
+        no_key = FakeSteam(api_key="")
+        res = srv.check_steam_friend_graph_sync(no_key, [STEAM_A, STEAM_B])
+        self.assertFalse(res.ok)
+        self.assertTrue(any("STEAM_API_KEY" in p for p in res.problems))
+        one = FakeSteam(summaries=_steam_public(STEAM_A), friends={STEAM_A: set()})
+        res = srv.check_steam_friend_graph_sync(one, [STEAM_A])
+        self.assertFalse(res.ok)
+        self.assertTrue(any("at least 2" in p for p in res.problems))
+
+    def test_steam_api_http_and_key_scrubbed_from_errors(self):
+        import urllib.parse as up
+
+        records = []
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                records.append(self.path)
+                parsed = up.urlparse(self.path)
+                qs = up.parse_qs(parsed.query)
+                if parsed.path.startswith("/ISteamUser/ResolveVanityURL"):
+                    payload = {"response": {"success": 1, "steamid": STEAM_A}}
+                    code = 200
+                elif parsed.path.startswith("/ISteamUser/GetPlayerSummaries"):
+                    ids = qs["steamids"][0].split(",")
+                    payload = {"response": {"players": [
+                        {"steamid": i, "communityvisibilitystate": 3,
+                         "personaname": "P"} for i in ids]}}
+                    code = 200
+                elif parsed.path.startswith("/ISteamUser/GetFriendList"):
+                    sid = qs["steamid"][0]
+                    if sid == STEAM_C:
+                        self.send_response(403)
+                        body = f"forbidden {self.path}".encode()
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    fam = {STEAM_A: [STEAM_B], STEAM_B: [STEAM_A]}
+                    payload = {"friendslist": {"friends": [
+                        {"steamid": x, "relationship": "friend"}
+                        for x in fam.get(sid, [])]}}
+                    code = 200
+                else:
+                    payload, code = {}, 404
+                body = json.dumps(payload).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            port = httpd.server_address[1]
+            client = srv.SteamAPI("test-key-secret", api_base=f"http://127.0.0.1:{port}")
+            self.assertEqual(client.resolve_vanity_url("bob"), STEAM_A)
+            summaries = client.get_player_summaries([STEAM_A, STEAM_B])
+            self.assertEqual(set(summaries), {STEAM_A, STEAM_B})
+            self.assertEqual(client.get_friend_ids(STEAM_A), {STEAM_B})
+            with self.assertRaises(srv.SteamError) as ctx:
+                client.get_friend_ids(STEAM_C)
+            self.assertNotIn("test-key-secret", str(ctx.exception))
+            self.assertTrue(any("key=test-key-secret" in r for r in records))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_config_from_env_steam_fields(self):
+        keys = ["TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USER_ID", "STEAM_API_KEY",
+                "STEAM_FRIEND_CHECK_IDS", "STEAM_FRIEND_CHECK_TTL_SEC"]
+        saved = {k: os.environ.get(k) for k in keys}
+        try:
+            os.environ["TELEGRAM_BOT_TOKEN"] = "t"
+            os.environ["TELEGRAM_ALLOWED_USER_ID"] = "111"
+            os.environ["STEAM_API_KEY"] = "sekrit"
+            os.environ["STEAM_FRIEND_CHECK_IDS"] = \
+                f"{STEAM_A}, https://steamcommunity.com/id/bob {STEAM_C}"
+            os.environ["STEAM_FRIEND_CHECK_TTL_SEC"] = "5"
+            cfg = srv.Config.from_env()
+            self.assertEqual(cfg.steam_api_key, "sekrit")
+            self.assertEqual(cfg.steam_friend_check_ids,
+                             (STEAM_A, "https://steamcommunity.com/id/bob", STEAM_C))
+            self.assertEqual(cfg.steam_friend_check_ttl_sec, 5.0)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    # -- Broker gate -------------------------------------------------------
+    def _steam_cfg(self, **kw):
+        base = dict(steam_friend_check_ids=(STEAM_A, STEAM_B), steam_api_key="k",
+                    steam_friend_check_ttl_sec=300.0)
+        base.update(kw)
+        return make_cfg(**base)
+
+    async def test_gate_passes_and_caches(self):
+        calls = []
+
+        def checker():
+            calls.append(1)
+            return srv.SteamFriendCheckResult(
+                ok=True, account_ids=(STEAM_A, STEAM_B),
+                friend_counts={STEAM_A: 1, STEAM_B: 1})
+
+        rec = Recorder()
+        b = srv.Broker(self._steam_cfg(), rec, steam_checker=checker)
+        res = await b.send_message("hi")
+        self.assertEqual(res["steam_friend_check"], "passed")
+        self.assertEqual(len(rec.sent), 1)
+        await b.send_message("hi2")
+        self.assertEqual(len(calls), 1)  # cached within TTL
+        self.assertEqual(len(rec.sent), 2)
+        st = b.status_dict()["steam_friend_check"]
+        self.assertTrue(st["enabled"])
+        self.assertEqual(st["accounts"], [STEAM_A, STEAM_B])
+        self.assertTrue(st["last_result"]["ok"])
+
+    async def test_gate_blocks_send_message_file_and_ask(self):
+        def checker():
+            return srv.SteamFriendCheckResult(ok=False, problems=[
+                f"profile/friends not public (communityvisibilitystate=1): {STEAM_B}",
+                f"{STEAM_A} missing {STEAM_B} as a friend"])
+
+        rec = Recorder()
+        sent_files = []
+
+        async def fs(chat_id, path, caption=None, parse_mode=None):
+            sent_files.append(chat_id)
+            return {"message_id": 1}
+
+        b = srv.Broker(self._steam_cfg(), rec, file_sender=fs, steam_checker=checker)
+        with self.assertRaises(srv.BrokerError) as ctx:
+            await b.send_message("hi")
+        self.assertIn("steam friend pre-send check failed", str(ctx.exception))
+        self.assertIn("not public", str(ctx.exception))
+        self.assertEqual(rec.sent, [])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "f.txt"
+            p.write_text("x", encoding="utf-8")
+            with self.assertRaises(srv.BrokerError):
+                await b.send_file(p)
+        self.assertEqual(sent_files, [])
+        with self.assertRaises(srv.BrokerError):
+            await b.ask_user("question?")
+        self.assertIsNone(b.pending)
+        self.assertEqual(rec.sent, [])
+
+    async def test_gate_disabled_by_default_never_calls_checker(self):
+        def checker():
+            raise AssertionError("checker must not run when gate is off")
+
+        rec = Recorder()
+        b = srv.Broker(make_cfg(), rec, steam_checker=checker)
+        res = await b.send_message("hi")
+        self.assertEqual(res["steam_friend_check"], "disabled")
+        self.assertEqual(len(rec.sent), 1)
+        self.assertFalse(b.status_dict()["steam_friend_check"]["enabled"])
+
+    async def test_gate_enabled_without_checker_or_erroring_checker_blocks(self):
+        rec = Recorder()
+        b = srv.Broker(self._steam_cfg(), rec)
+        with self.assertRaises(srv.BrokerError) as ctx:
+            await b.send_message("hi")
+        self.assertIn("no Steam checker is wired", str(ctx.exception))
+        self.assertEqual(rec.sent, [])
+
+        def boom():
+            raise RuntimeError("steam exploded")
+
+        b2 = srv.Broker(self._steam_cfg(), rec, steam_checker=boom)
+        with self.assertRaises(srv.BrokerError) as ctx2:
+            await b2.send_message("hi")
+        self.assertIn("errored", str(ctx2.exception))
+        self.assertEqual(rec.sent, [])
 
 
 class TestBrokerAsync(unittest.IsolatedAsyncioTestCase):
@@ -1648,7 +1943,7 @@ class TestEndToEnd(unittest.TestCase):
                 client.send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
                 tools = client.wait_for_id(2)["result"]["tools"]
                 self.assertEqual({t["name"] for t in tools},
-                                 {"ask_user", "send_message", "send_file", "download_media", "check_inbox", "wait_for_message", "check_update", "status"})
+                                 {"ask_user", "send_message", "send_file", "send_photo", "download_media", "check_inbox", "wait_for_message", "check_update", "status", "tts_list_voices", "tts_speak", "send_aoba_discord_message"})
 
                 # blocking ask -> DM by default -> user replies -> answer returns
                 client.send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
