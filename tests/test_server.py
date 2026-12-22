@@ -73,6 +73,20 @@ class TestDotenvAndChunking(unittest.TestCase):
         self.assertEqual(parsed["D"], "x")
         self.assertEqual(parsed["EMPTY"], "")
 
+    def test_docker_bot_api_run_argv(self):
+        cfg = make_cfg(bot_api_docker=True, bot_api_id="12345",
+                       bot_api_hash="hash123", bot_api_port=9999)
+        argv = srv._docker_bot_api_run_argv(cfg, cli="docker")
+        self.assertEqual(argv[:3], ["docker", "run", "-d"])
+        self.assertIn("--name", argv)
+        self.assertIn("telegram-mcp-botapi", argv)
+        self.assertIn("127.0.0.1:9999:8081", argv)   # loopback-only host port
+        self.assertIn("TELEGRAM_API_ID=12345", argv)
+        self.assertIn("TELEGRAM_LOCAL=1", argv)      # entrypoint reads env, ignores docker args
+        self.assertNotIn("--local", argv)
+        self.assertIn("telegram-mcp-botapi-data:/var/lib/telegram-bot-api", argv)
+        self.assertEqual(argv[-1], "aiogram/telegram-bot-api:latest")
+
     def test_local_bot_api_argv(self):
         cfg = make_cfg(local_bot_api=True, bot_api_id="12345",
                        bot_api_hash="hash123", bot_api_bin="/opt/telegram-bot-api",

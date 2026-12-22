@@ -332,6 +332,9 @@ class Config:
     bot_api_id: str = ""                    # TELEGRAM_API_ID (my.telegram.org/apps), never printed
     bot_api_hash: str = ""                  # TELEGRAM_API_HASH, never printed
     bot_api_bin: str = ""                   # TELEGRAM_BOT_API_BIN (default: telegram-bot-api on PATH)
+    bot_api_docker: bool = False            # TELEGRAM_BOT_API_DOCKER: run via docker/podman container instead of a local binary
+    bot_api_image: str = "aiogram/telegram-bot-api:latest"
+    bot_api_container: str = "telegram-mcp-botapi"
     bot_api_port: int = 8081
     bot_api_dir: Path = field(default_factory=lambda: _state_dir() / "local-bot-api")
     state_file: Path = field(default_factory=lambda: _state_dir() / "state.json")
@@ -419,6 +422,11 @@ class Config:
             bot_api_id=os.environ.get("TELEGRAM_API_ID", "").strip(),
             bot_api_hash=os.environ.get("TELEGRAM_API_HASH", "").strip(),
             bot_api_bin=os.environ.get("TELEGRAM_BOT_API_BIN", "").strip(),
+            bot_api_docker=_env_bool("TELEGRAM_BOT_API_DOCKER", False),
+            bot_api_image=os.environ.get("TELEGRAM_BOT_API_IMAGE", "").strip()
+                          or "aiogram/telegram-bot-api:latest",
+            bot_api_container=os.environ.get("TELEGRAM_BOT_API_CONTAINER", "").strip()
+                              or "telegram-mcp-botapi",
             bot_api_port=bot_api_port,
             bot_api_dir=bot_api_dir,
             state_file=state_file,
@@ -3011,7 +3019,8 @@ class Broker:
             },
             "file_sending": self._file_sender is not None,
             "photo_sending": self._photo_sender is not None,
-            "local_bot_api": bool(getattr(self.config, "local_bot_api", False)),
+            "local_bot_api": bool(getattr(self.config, "local_bot_api", False)
+                                 or getattr(self.config, "bot_api_docker", False)),
             "reaction_sending": self._reaction_sender is not None,
             "media_downloading": self._media_downloader is not None,
             "tts": {
@@ -4185,19 +4194,136 @@ def _local_bot_api_argv(cfg: Config) -> list[str]:
             "--local", f"--http-port={cfg.bot_api_port}", f"--dir={cfg.bot_api_dir}"]
 
 
-def _start_local_bot_api(cfg: Config) -> subprocess.Popen | None:
+def _docker_bot_api_run_argv(cfg: Config, cli: str = "docker") -> list[str]:
+    """Argv for `docker run` of the aiogram/telegram-bot-api image.
+
+    The image entrypoint builds the server command from env vars and
+    ignores extra container args, so --local is passed as TELEGRAM_LOCAL=1
+    and the in-container HTTP port stays 8081 (host port is mapped)."""
+    return [cli, "run", "-d", "--name", cfg.bot_api_container,
+            "-p", f"127.0.0.1:{cfg.bot_api_port}:8081",
+            "-e", f"TELEGRAM_API_ID={cfg.bot_api_id}",
+            "-e", f"TELEGRAM_API_HASH={cfg.bot_api_hash}",
+            "-e", "TELEGRAM_LOCAL=1",
+            "-v", f"{cfg.bot_api_container}-data:/var/lib/telegram-bot-api",
+            cfg.bot_api_image]
+
+
+class _DockerBotApiProc:
+    """Popen-like handle for a docker/podman-managed Bot API container."""
+
+    def __init__(self, cli: str, name: str):
+        self.cli = cli
+        self.name = name
+        self.returncode: int | None = None
+
+    def _run(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([self.cli, *args], capture_output=True,
+                              text=True, timeout=60)
+
+    def poll(self) -> int | None:
+        if self.returncode is not None:
+            return self.returncode
+        try:
+            r = self._run("inspect", "-f", "{{.State.Running}}", self.name)
+        except Exception:
+            self.returncode = 1
+            return 1
+        if r.returncode != 0 or r.stdout.strip() != "true":
+            self.returncode = 1
+            return 1
+        return None
+
+    def terminate(self) -> None:
+        try:
+            self._run("stop", "-t", "5", self.name)
+        except Exception:
+            pass
+
+    def kill(self) -> None:
+        try:
+            self._run("kill", self.name)
+        except Exception:
+            pass
+
+    def wait(self, timeout: float | None = None) -> int:
+        deadline = None if timeout is None else time.time() + timeout
+        while True:
+            rc = self.poll()
+            if rc is not None:
+                return rc
+            if deadline is not None and time.time() >= deadline:
+                raise subprocess.TimeoutExpired(cmd=self.name, timeout=timeout)
+            time.sleep(0.25)
+
+
+def _start_local_bot_api_docker(cfg: Config) -> _DockerBotApiProc:
+    cli = shutil.which("docker") or shutil.which("podman")
+    if not cli:
+        raise SystemExit(
+            "TELEGRAM_BOT_API_DOCKER=1 but neither docker nor podman found on PATH")
+    name = cfg.bot_api_container
+    handle = _DockerBotApiProc(cli, name)
+    try:
+        insp = handle._run("inspect", "-f", "{{.State.Running}}", name)
+        exists = insp.returncode == 0
+    except Exception:
+        exists = False
+    if exists:
+        if handle.poll() is None:
+            log(f"local Bot API container {name} already running — reusing")
+        else:
+            log(f"starting existing local Bot API container {name}")
+            r = handle._run("start", name)
+            if r.returncode != 0:
+                raise SystemExit(f"docker start {name} failed: {r.stderr.strip()[:400]}")
+    else:
+        log(f"starting local Bot API container {name} via {cli} (image {cfg.bot_api_image})")
+        r = subprocess.run(_docker_bot_api_run_argv(cfg, cli),
+                           capture_output=True, text=True, timeout=180)
+        if r.returncode != 0:
+            raise SystemExit(
+                f"docker run for local Bot API failed (rc={r.returncode}): "
+                f"{(r.stderr or r.stdout).strip()[:600]}")
+    health_url = f"http://127.0.0.1:{cfg.bot_api_port}/"
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        if handle.poll() is not None:
+            try:
+                logs = handle._run("logs", "--tail", "30", name)
+                tail = (logs.stdout or logs.stderr or "")[-800:]
+            except Exception:
+                tail = ""
+            raise SystemExit(
+                f"local Bot API container exited early; last log lines:\n{tail}")
+        try:
+            with urllib.request.urlopen(health_url, timeout=2) as resp:
+                resp.read(64)
+            log(f"local Bot API container up on port {cfg.bot_api_port} (container {name})")
+            return handle
+        except Exception:
+            time.sleep(0.5)
+    raise SystemExit(
+        f"local Bot API container did not answer on {health_url} within 60s; "
+        f"see `docker logs {name}` / `{cli} logs {name}`")
+
+
+def _start_local_bot_api(cfg: Config) -> subprocess.Popen | _DockerBotApiProc | None:
     """Spawn the local Bot API server subprocess (owner daemon only).
 
     Returns the process, or None when local mode is disabled. Raises
     SystemExit with an actionable message on missing keys/binary or if
     the server dies/exits during startup health-wait. Child stdout/stderr
     go to <bot_api_dir>/server.log — never the MCP stdio pipes."""
-    if not cfg.local_bot_api:
+    if not cfg.local_bot_api and not cfg.bot_api_docker:
         return None
     if not cfg.bot_api_id or not cfg.bot_api_hash:
         raise SystemExit(
-            "TELEGRAM_LOCAL_BOT_API=1 requires TELEGRAM_API_ID and "
+            "local Bot API mode (TELEGRAM_LOCAL_BOT_API=1 or "
+            "TELEGRAM_BOT_API_DOCKER=1) requires TELEGRAM_API_ID and "
             "TELEGRAM_API_HASH in .env (from my.telegram.org/apps)")
+    if cfg.bot_api_docker:
+        return _start_local_bot_api_docker(cfg)
     binary = cfg.bot_api_bin or "telegram-bot-api"
     resolved = shutil.which(binary) if "/" not in binary else (
         binary if Path(binary).is_file() else None)
@@ -4354,7 +4480,7 @@ async def serve(cfg: Config) -> int:
     daemon: DaemonLink | None = None
     local_proc: subprocess.Popen | None = None
     try:
-        if cfg.local_bot_api:
+        if cfg.local_bot_api or cfg.bot_api_docker:
             local_proc = _start_local_bot_api(cfg)
             if cfg.api_base == "https://api.telegram.org":
                 cfg.api_base = f"http://127.0.0.1:{cfg.bot_api_port}"
