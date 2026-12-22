@@ -292,6 +292,26 @@ class TestFilter(unittest.TestCase):
             cfg, BOT_ID, BOT_NAME)
         self.assertIsNone(stranger)
 
+    def test_allowlisted_bot_sender_in_group(self):
+        BOT_PEER = 777000111
+        cfg = make_cfg(group_allowed_user_ids=(BOT_PEER,))
+        # allowlisted bot pinging in the configured group: accepted
+        upd = make_update(f"@{BOT_NAME} hello bot", user_id=BOT_PEER,
+                          chat_id=GROUP, chat_type="supergroup", uid=25)
+        upd["message"]["from"]["is_bot"] = True
+        m = srv.update_to_inbound(upd, cfg, BOT_ID, BOT_NAME)
+        self.assertIsNotNone(m)
+        # non-allowlisted bot pinging: still dropped (loop guard)
+        upd2 = make_update(f"@{BOT_NAME} hello bot", user_id=888000222,
+                           chat_id=GROUP, chat_type="supergroup", uid=26)
+        upd2["message"]["from"]["is_bot"] = True
+        self.assertIsNone(srv.update_to_inbound(upd2, cfg, BOT_ID, BOT_NAME))
+        # allowlisted bot without a ping: still gated by the ping rule
+        upd3 = make_update("just chatting", user_id=BOT_PEER,
+                           chat_id=GROUP, chat_type="supergroup", uid=27)
+        upd3["message"]["from"]["is_bot"] = True
+        self.assertIsNone(srv.update_to_inbound(upd3, cfg, BOT_ID, BOT_NAME))
+
     def test_wrong_group_ignored(self):
         m = srv.update_to_inbound(
             make_update(f"@{BOT_NAME} hi", chat_id=-999, chat_type="supergroup"),

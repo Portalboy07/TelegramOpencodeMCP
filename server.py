@@ -3112,10 +3112,14 @@ def update_to_inbound(update: dict, cfg: Config, bot_id: int | None,
         return None
     if not str(text).strip() and media is None and reply_media is None and not reply_text:
         return None
-    if sender.get("is_bot"):
-        return None
     is_main_user = user_id == cfg.allowed_user_id
     is_group_user = user_id in cfg.current_group_allowed_user_ids()
+    if sender.get("is_bot") and not is_group_user:
+        # Bot senders are dropped unless explicitly allowlisted for the
+        # group (e.g. another bot in bot-to-bot chats). Non-allowlisted
+        # bots never reach the agent — loop guard. Allowlisted bots still
+        # have to pass the ping gate below.
+        return None
     if chat_type == "private":
         # group-only extra users are NOT allowed in DM (pp), only the main user
         if not is_main_user:
