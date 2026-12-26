@@ -87,6 +87,21 @@ class TestDotenvAndChunking(unittest.TestCase):
         self.assertIn("telegram-mcp-botapi-data:/var/lib/telegram-bot-api", argv)
         self.assertEqual(argv[-1], "aiogram/telegram-bot-api:latest")
 
+    def test_local_bot_api_responding_http_error_counts_as_up(self):
+        import urllib.error as _ue
+        from unittest import mock
+
+        def http_404(url, timeout=None):
+            raise _ue.HTTPError(url, 404, "Not Found", {}, None)
+
+        def conn_refused(url, timeout=None):
+            raise _ue.URLError("connection refused")
+
+        with mock.patch.object(srv.urllib.request, "urlopen", http_404):
+            self.assertTrue(srv._local_bot_api_responding("http://127.0.0.1:8081/"))
+        with mock.patch.object(srv.urllib.request, "urlopen", conn_refused):
+            self.assertFalse(srv._local_bot_api_responding("http://127.0.0.1:8081/"))
+
     def test_local_bot_api_argv(self):
         cfg = make_cfg(local_bot_api=True, bot_api_id="12345",
                        bot_api_hash="hash123", bot_api_bin="/opt/telegram-bot-api",

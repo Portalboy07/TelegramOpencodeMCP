@@ -4187,6 +4187,21 @@ def start_stdin_reader(queue: asyncio.Queue) -> None:
 # modes: --check, --discover, serve (default)
 # --------------------------------------------------------------------------
 
+def _local_bot_api_responding(health_url: str) -> bool:
+    """True when anything answers on the local Bot API address.
+
+    The server returns 404 for GET / — an HTTP error still proves the
+    server is up, only connection-level failures mean it is not."""
+    try:
+        with urllib.request.urlopen(health_url, timeout=2) as resp:
+            resp.read(64)
+        return True
+    except urllib.error.HTTPError:
+        return True
+    except Exception:
+        return False
+
+
 def _local_bot_api_argv(cfg: Config) -> list[str]:
     """Argv for the self-hosted telegram-bot-api binary (single process)."""
     binary = cfg.bot_api_bin or "telegram-bot-api"
@@ -4296,13 +4311,10 @@ def _start_local_bot_api_docker(cfg: Config) -> _DockerBotApiProc:
                 tail = ""
             raise SystemExit(
                 f"local Bot API container exited early; last log lines:\n{tail}")
-        try:
-            with urllib.request.urlopen(health_url, timeout=2) as resp:
-                resp.read(64)
+        if _local_bot_api_responding(health_url):
             log(f"local Bot API container up on port {cfg.bot_api_port} (container {name})")
             return handle
-        except Exception:
-            time.sleep(0.5)
+        time.sleep(0.5)
     raise SystemExit(
         f"local Bot API container did not answer on {health_url} within 60s; "
         f"see `docker logs {name}` / `{cli} logs {name}`")
@@ -4350,13 +4362,10 @@ def _start_local_bot_api(cfg: Config) -> subprocess.Popen | _DockerBotApiProc | 
             raise SystemExit(
                 f"local Bot API server exited early (rc={proc.returncode}); "
                 f"last log lines:\n{tail}")
-        try:
-            with urllib.request.urlopen(health_url, timeout=2) as resp:
-                resp.read(64)
+        if _local_bot_api_responding(health_url):
             log(f"local Bot API server up on port {cfg.bot_api_port} (pid {proc.pid})")
             return proc
-        except Exception:
-            time.sleep(0.5)
+        time.sleep(0.5)
     raise SystemExit(
         f"local Bot API server did not answer on {health_url} within 30s; "
         f"see {log_path}")
