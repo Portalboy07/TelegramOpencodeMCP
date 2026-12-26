@@ -116,6 +116,17 @@ next to `server.py`). Real env vars win over `.env`. Never commit `.env`.
 | `check_update` | — | Compare local git HEAD (server.py dir) with the GitHub branch tip: `up_to_date` / `update_available` / `unknown_local` (zip installs) / `error`. Read-only. |
 | `status` | — | Configured chats, pending question, inbox depth, delivery target, all known/active sessions. |
 
+**Steam friends pre-send gate (opt-in).** When `STEAM_FRIEND_CHECK_IDS` lists
+accounts (SteamID64s or profile/vanity URLs), `send_message`, `send_file` and
+`ask_user` first check — via the Steam Web API (`STEAM_API_KEY` required) —
+that every listed profile is public (`communityvisibilitystate == 3`) **and**
+friends with every other listed account. Failure is fail-closed: nothing is
+sent and the tool error lists each private/unreadable profile and each missing
+pair. A completed check is cached for `STEAM_FRIEND_CHECK_TTL_SEC` (default
+300s; `0` re-checks every send). With no ids configured the gate is fully off
+and sends behave exactly as before. `status` reports the gate state and the
+last check result.
+
 Outbound default is `target="auto"` (per-session chat context): the bridge
 remembers which chat (DM or group) each session most recently heard from
 (30 min), and that session's outbound messages auto-route back there —
@@ -241,7 +252,10 @@ agent messages are formatted Telegram HTML (markdown converted).
 | `TELEGRAM_ALLOWED_USER_ID` | yes | — | The single user who may answer/ping |
 | `TELEGRAM_DM_CHAT_ID` | no | = allowed user id | DM chat; the default answer target |
 | `TELEGRAM_ALLOWED_CHAT_ID` | no | — | One group chat to listen in (ping-only) |
-| `TELEGRAM_GROUP_ALLOWED_USER_IDS` | no | — | Extra user ids allowed **only in that group** (comma-separated; never DM) |
+| `TELEGRAM_GROUP_ALLOWED_USER_IDS` | no | — | Extra user ids allowed **only in that group** (comma-separated; never DM). Re-read from `.env` on every check — edits take effect without reloading MCP |
+| `STEAM_FRIEND_CHECK_IDS` | no | — | Opt-in pre-send gate (see below): SteamID64s or steamcommunity profile/vanity URLs, comma-separated, at least 2. Empty = gate off |
+| `STEAM_API_KEY` | if gate on | — | Steam Web API key (never commit/paste in chat); required when the gate is enabled |
+| `STEAM_FRIEND_CHECK_TTL_SEC` | no | `300` | Reuse a completed Steam check for this many seconds (`0` = check on every send) |
 | `TELEGRAM_ASK_TIMEOUT_SEC` | no | `0` (forever) | Max wait for `ask_user`; per-call `timeout_sec` overrides |
 | `TELEGRAM_POLL_TIMEOUT_SEC` | no | `25` | Telegram long-poll seconds |
 | `TELEGRAM_PIN_SESSION` | no | `0` | Pin to first OpenCode sessionID seen (see caveat above) |
